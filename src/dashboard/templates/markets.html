@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Markets — Kalshi Sports Bot{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h2>Markets</h2>
+    <p class="subtitle">Open NBA men's, ATP tennis, and IPL cricket markets — live-only filter from config.yaml</p>
+  </div>
+  <div class="header-actions">
+    <button class="btn btn-primary" id="refresh-markets">Refresh Markets</button>
+  </div>
+</div>
+
+<div id="markets-alert" class="alert alert-info" style="display:none;"></div>
+
+<div class="card" style="margin-bottom:16px;">
+  <span class="label">Markets Found</span>
+  <div class="value" id="markets-count">—</div>
+</div>
+
+<section>
+  <table>
+    <thead>
+      <tr>
+        <th>Ticker</th>
+        <th>Sport</th>
+        <th>State</th>
+        <th>Title</th>
+        <th>Volume ($)</th>
+        <th>YES Bid</th>
+        <th>YES Ask</th>
+        <th>NO Bid</th>
+        <th>NO Ask</th>
+        <th>Last</th>
+      </tr>
+    </thead>
+    <tbody id="markets-body">
+      <tr><td colspan="10" class="empty">Click Refresh to load markets</td></tr>
+    </tbody>
+  </table>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  async function loadMarkets() {
+    const btn = document.getElementById("refresh-markets");
+    btn.disabled = true;
+    btn.textContent = "Loading…";
+    try {
+      const data = await apiGet("/api/markets");
+      document.getElementById("markets-count").textContent = data.count;
+      const stateColors = {
+        live: "#34c759",
+        pregame: "#f5a623",
+        post: "#888",
+        futures: "#ff453a",
+        unknown: "#999",
+      };
+      const rows = (data.markets || []).map(m => {
+        const s = (m.live_state || "unknown");
+        const color = stateColors[s] || "#999";
+        return `
+        <tr>
+          <td>${fmtMarket(m.ticker, m.title)}</td>
+          <td>${m.sport.toUpperCase()}</td>
+          <td><span style="color:${color};text-transform:uppercase;font-size:0.75rem;font-weight:600;">${s}</span></td>
+          <td>${m.title}</td>
+          <td>${Number(m.volume_dollars).toLocaleString()}</td>
+          <td>${fmtPrice(m.yes_bid)}</td>
+          <td>${fmtPrice(m.yes_ask)}</td>
+          <td>${fmtPrice(m.no_bid)}</td>
+          <td>${fmtPrice(m.no_ask)}</td>
+          <td>${fmtPrice(m.last_price)}</td>
+        </tr>`;
+      }).join("");
+      renderTable(document.getElementById("markets-body"), rows, "No qualifying markets found", 10);
+      showToast("markets-alert", `Loaded ${data.count} markets`, "success");
+    } catch (err) {
+      showToast("markets-alert", err.message, "error");
+      renderTable(document.getElementById("markets-body"), null, err.message, 10);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Refresh Markets";
+    }
+  }
+
+  document.getElementById("refresh-markets").addEventListener("click", loadMarkets);
+</script>
+{% endblock %}

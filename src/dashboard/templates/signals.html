@@ -1,0 +1,127 @@
+{% extends "base.html" %}
+{% block title %}Signals — Kalshi Sports Bot{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h2>Signal Log</h2>
+    <p class="subtitle">Strategy signals with pattern types (2B, channel, bull flag, momentum)</p>
+  </div>
+</div>
+
+<section>
+  <h3>Pattern Learning</h3>
+  <p class="subtitle">Win rate by pattern and sport — updated as trades close</p>
+  <p class="subtitle" id="learning-thresholds" style="margin-top:-4px;font-size:0.85rem;opacity:0.75;">—</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern</th><th>Sport</th><th>Trades</th><th>Wins</th><th>Losses</th>
+        <th>Win Rate</th><th>Total P&amp;L</th><th>Avg P&amp;L</th>
+      </tr>
+    </thead>
+    <tbody id="learning-body">
+      <tr><td colspan="8" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<div class="filters">
+  <div class="filter-group">
+    <label>Ticker</label>
+    <input type="text" id="filter-ticker" placeholder="e.g. KXATP">
+  </div>
+  <div class="filter-group">
+    <label>Pattern</label>
+    <select id="filter-pattern">
+      <option value="">All</option>
+      <option value="double_bottom">Double Bottom (2B)</option>
+      <option value="double_bottom_baseline_cross">2B Baseline Cross</option>
+      <option value="channel_breakout">Channel Breakout</option>
+      <option value="wedge_breakout">Wedge Breakout</option>
+      <option value="bull_flag">Bull Flag</option>
+      <option value="momentum">Momentum</option>
+      <option value="double_top">Double Top</option>
+    </select>
+  </div>
+  <div class="filter-group">
+    <label>Signal Type</label>
+    <input type="text" id="filter-signal-type" placeholder="e.g. ENTER_LONG">
+  </div>
+  <button class="btn btn-primary" id="apply-filters">Apply Filters</button>
+</div>
+
+<section>
+  <table>
+    <thead>
+      <tr>
+        <th>Time</th><th>Signal</th><th>Ticker</th><th>Side</th>
+        <th>Price</th><th>Pattern</th><th>Mode</th><th>Reason</th>
+      </tr>
+    </thead>
+    <tbody id="signals-body">
+      <tr><td colspan="8" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  async function loadLearningStats() {
+    const data = await apiGet("/api/learning/stats");
+    const t = data.thresholds || {};
+    const thresholdEl = document.getElementById("learning-thresholds");
+    if (thresholdEl) {
+      const skipPct = ((t.skip_threshold ?? 0) * 100).toFixed(0);
+      const boostPct = ((t.boost_threshold ?? 0) * 100).toFixed(0);
+      const state = t.enabled ? "ON" : "OFF";
+      thresholdEl.textContent =
+        `Learning gate ${state} · skip < ${skipPct}% win · boost ≥ ${boostPct}% ` +
+        `(x${t.boost_multiplier ?? 1}) · min ${t.min_samples ?? 0} trades`;
+    }
+    const rows = (data.pattern_stats || []).map(s => `
+      <tr>
+        <td>${s.pattern_type}</td>
+        <td>${(s.sport || "—").toUpperCase()}</td>
+        <td>${s.trades}</td>
+        <td>${s.wins}</td>
+        <td>${s.losses}</td>
+        <td>${(s.win_rate * 100).toFixed(1)}%</td>
+        <td class="${s.total_pnl >= 0 ? 'positive' : 'negative'}">${fmtPrice(s.total_pnl)}</td>
+        <td class="${s.avg_pnl >= 0 ? 'positive' : 'negative'}">${fmtPrice(s.avg_pnl)}</td>
+      </tr>`).join("");
+    renderTable(document.getElementById("learning-body"), rows, "No closed trades yet — stats appear after exits", 8);
+  }
+
+  async function loadSignals() {
+    const params = new URLSearchParams({ limit: "200" });
+    const ticker = document.getElementById("filter-ticker").value.trim();
+    const pattern = document.getElementById("filter-pattern").value;
+    const signalType = document.getElementById("filter-signal-type").value.trim();
+    if (ticker) params.set("ticker", ticker);
+    if (pattern) params.set("pattern_type", pattern);
+    if (signalType) params.set("signal_type", signalType);
+
+    const data = await apiGet("/api/signals?" + params);
+    const rows = (data.signals || []).map(s => `
+      <tr>
+        <td>${fmtTime(s.timestamp)}</td>
+        <td>${s.signal_type}</td>
+        <td>${fmtMarket(s.ticker, s.title)}</td>
+        <td>${s.side}</td>
+        <td>${fmtPrice(s.price)}</td>
+        <td>${s.pattern_type || "—"}</td>
+        <td>${s.mode}</td>
+        <td>${s.reason}</td>
+      </tr>`).join("");
+    renderTable(document.getElementById("signals-body"), rows, "No signals match filters", 8);
+  }
+
+  document.getElementById("apply-filters").addEventListener("click", loadSignals);
+  loadLearningStats();
+  loadSignals();
+  setInterval(loadLearningStats, REFRESH_MS);
+  setInterval(loadSignals, REFRESH_MS);
+</script>
+{% endblock %}

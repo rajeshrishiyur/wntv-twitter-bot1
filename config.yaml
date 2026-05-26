@@ -1,0 +1,233 @@
+kalshi:
+  env: demo  # demo | prod — overridden by KALSHI_ENV
+
+trading:
+  mode: paper  # alerts | paper | live — overridden by TRADING_MODE
+  poll_interval_seconds: 8
+  max_position_size: 10
+  max_daily_loss: 100.0
+  default_order_count: 1
+  initial_bankroll: 1000.0  # paper mode starting balance
+  price_refresh_batch_size: 15  # markets to refresh per cycle (avoids 429)
+
+# Risk limits tuned for ~$93 live bankroll (conservative; scale up if balance grows)
+risk:
+  max_risk_per_trade_pct: 1.5       # max 1.5% of usable bankroll risked per trade (~$1.12 on $93)
+  max_contracts_per_order: 2        # hard cap contracts per order
+  max_open_positions: 2             # max simultaneous positions
+  max_daily_loss_usd: 10.0          # halt trading after this daily loss (~11% of $93)
+  max_total_exposure_usd: 28.0      # max $ at risk across all open positions (~30% of $93)
+  stop_loss_pct: 0.08                # hard stop: exit if down 8% from entry
+  max_entry_slippage_pct: 0.02       # skip entry if fill price > signal + 2%
+  min_account_reserve_pct: 20.0      # always keep 20% of bankroll untouched
+  cooldown_after_stop_seconds: 300   # wait 5 min before re-entering same ticker after a losing exit
+
+markets:
+  sports:
+    - nba   # men's professional basketball only
+    - atp   # men's ATP tennis
+    - wta   # women's WTA tennis
+    - ipl   # Indian Premier League cricket only
+  # Minimum contract volume (each Kalshi contract = $1 face value).
+  # NBA/IPL playoff games trade 2-5M contracts; marquee ATP matches hit 1-2M.
+  # 1M cuts to top-tier liquidity only (user preference).
+  min_volume_dollars: 500000
+  status: open
+  # Trade ONLY currently-live or starting-today markets (skips multi-day futures).
+  # Detection uses Kalshi close_time:
+  #   - close_time within live_window_hours  -> "live"
+  #   - close_time > 48 hours away           -> "futures" (skipped)
+  #   - close_time in the past               -> "post"   (skipped)
+  # If timing fields are missing the market is still allowed.
+  live_only: true         # only show currently-live or starting-within-window matches
+  live_window_hours: 12   # event_occurrence_datetime within +/- this many hours counts as "live"
+  scan_limit: 200          # Markets page (larger so deep events aren't truncated)
+  bot_scan_limit: 50       # Bot monitoring (lighter API load)
+  page_size: 100           # Kalshi max — fewest requests for full coverage
+  max_pages_per_series: 5  # 5 x 100 = 500 markets per series, covers full French Open R1+R2
+  page_delay_seconds: 0.8  # tighter delay since fewer total pages
+  rescan_interval_seconds: 120  # bot re-discovers new live markets every 2 min
+  # Series used by the bot for live monitoring (playoff/ game markets)
+  bot_series:
+    nba: ["KXNBAGAME", "KXNBATOTAL"]
+    # Men's tennis singles only. NEVER include KXATPDOUBLES, KXWTA*, KXTABLETENNIS,
+    # KXEXHIBITION*, or any KXMVE*/parlay series — the scanner hard-blocks them.
+    atp:
+      - KXATPMATCH        # ATP Tour singles match-winner
+      - KXATPGAME         # ATP Tennis Winner (game-level)
+      - KXTENNISGRANDSLAM # Grand Slam (French/Wimbledon/US/Aus Open men's singles)
+      - KXDDFMENSINGLES   # Dubai Duty Free men's singles
+    wta:
+      - KXWTAMATCH        # WTA Tour singles match-winner
+      - KXWTAGAME         # WTA Tennis Winner (game-level)
+    ipl: ["KXIPLGAME"]
+  series_tickers:
+    nba: ["KXNBA", "KXNBAGAME", "KXNBATOTAL"]
+    atp:
+      - KXATPMATCH
+      - KXATPGAME
+      - KXTENNISGRANDSLAM
+      - KXDDFMENSINGLES
+    wta:
+      - KXWTAMATCH
+      - KXWTAGAME
+    ipl: ["KXIPL", "KXIPLGAME"]
+
+kalshi_api:
+  min_request_interval_seconds: 1.2   # raised from 0.6 — avoids 429 when bot + dashboard scan simultaneously
+  max_retries: 5
+
+dashboard:
+  balance_refresh_seconds: 10  # auto-fetch Kalshi balance every N seconds
+
+strategy:
+  system1:
+    std_dev_window: 20
+    std_dev_exit_multiplier: 1.0   # σ below peak (now TRAILS — not anchored to entry)
+    min_price_ticks: 10
+    # Skip pattern detection on prices outside the tradeable entry zone.
+    # Aligned with the dick-rule thresholds so we don't run detection on
+    # markets we'd never enter anyway (miracle low / thin-upside high).
+    # Leaves a small buffer on each side so detectors still see prices
+    # approaching the zone for setup context.
+    min_signal_price: 0.10
+    max_signal_price: 0.80
+    # Combined exit strategy: trailing stop + lock-in floors + hard ceiling + 2T reversal.
+    # Priority: hard -8% > 90¢ ceiling > 2T reverse pattern > trailing 1σ-below-peak.
+    exit:
+      breakeven_after_gain: 0.05         # once unrealized >= 5¢, never exit below entry
+      lock_in_after_gain: 0.10           # once unrealized >= 10¢, lock in 5¢ profit minimum
+      lock_in_amount: 0.05               # how much profit to guarantee once locked
+      max_yes_exit_price: 0.90           # hard ceiling: exit YES at 90¢ (only 10¢ upside left)
+      min_no_exit_price: 0.10            # mirror floor for NO side
+      reverse_pattern_exit_enabled: true # exit long YES on 2T, short NO on 2B
+      # Fibonacci retracement exit — locks in profit when price retraces a
+      # configured % of the unrealized swing. Standard fib levels: 0.236 (24%),
+      # 0.382 (38%), 0.5 (50%), 0.618 (62%), 0.786 (79%). 50% is the classic
+      # "halfway back" exit — exits when half the gain has been given up.
+      # Acts as another floor on the trailing stop; whichever is tighter wins.
+      fib_exit_enabled: true
+      fib_retrace_level: 0.5             # exit when price retraces this fraction of the swing
+      min_swing_for_fib: 0.05            # only apply fib when unrealized gain >= 5¢
+      # Scale-out — partial profit-take at +1σ above entry, then let the runner
+      # ride to a wider ceiling. Requires position qty >= 2 (1-contract trades
+      # can't be split). The runner uses the same trailing stops + breakeven /
+      # lock-in / fib floors, but with the raised runner_ceiling.
+      scale_out_enabled: true
+      scale_out_trigger_sigmas: 1.0      # fire at +N σ above entry
+      scale_out_fraction: 0.70           # sell 70% at trigger, ride 30%
+      runner_ceiling: 0.99               # raised ceiling for the runner (vs 0.90 default)
+      runner_floor: 0.01                 # mirror for NO side
+      runner_std_dev_multiplier: 0.5     # tighter trail after scale-out (0.5σ vs 1.0σ)
+
+  # System 2: NBA totals fair-value strategy (KXNBATOTAL-* markets only).
+  # Polls cdn.nba.com (with ESPN failover) for live game state, projects the
+  # final total via pace + NBA-specific adjustments, and trades any strike
+  # bucket where the model's bucket probability differs from the Kalshi
+  # quote by at least `min_edge`.
+  #
+  # SHADOW MODE: We ship with min_edge = 0.99 so no real entries fire while
+  # the model calibrates. Lower this to 0.04 (4 cents) once empirical
+  # P(bucket | fair_p band) tracks predictions. See plan Step 9.
+  system2_totals:
+    enabled: true
+    sports: ["nba"]                       # IPL deferred — different model
+    min_edge: 0.99                        # shadow mode; drop to 0.04 post-calibration
+    log_observations: true                # append fair-value snapshots to JSONL
+    observations_log_path: data/totals_observations.jsonl
+    sigma_per_min: 1.6                    # pts/min residual; calibrate from settled outcomes
+    min_minutes_elapsed: 6.0              # don't trade Q1 first 6 min (pace too noisy)
+    enable_after_halftime_only: true      # user's reported edge zone
+    max_position_yes_price: 0.85          # never buy a near-certain bucket
+    max_position_no_price: 0.85
+    edge_collapse_exit_threshold: 0.01    # exit when edge falls below 1¢
+    adverse_sigma_exit_threshold: 2.0     # exit on >=2σ adverse pace drift
+    hard_time_exit_seconds: 60.0          # force exit when <60s remain on the clock
+    pace_adj:
+      garbage_time_threshold_pts: 18      # blowout >= this -> bench mob
+      garbage_time_window_seconds: 360    # last 6 min of regulation
+      garbage_time_factor: 0.70           # remaining-time scoring multiplier
+      clutch_threshold_pts: 8             # close-game definition
+      clutch_window_seconds: 180          # last 3 min of regulation
+      clutch_factor: 1.30                 # FT parade inflates total
+      second_half_lift: 1.04              # H2 averages ~2.5 pts above H1
+    feed:
+      primary: cdn.nba.com                # NBA's own CDN (~1.9s latency, no auth)
+      fallback: espn                      # ESPN scoreboard (~3.7s, used on primary failure)
+      poll_interval_seconds: 3            # matches CDN upstream TTL
+      ttl_seconds: 3                      # client-side cache duration
+      request_timeout_seconds: 5
+
+  system4_kinetic:
+    enabled: true
+    sports: ["nba", "atp", "wta"] # ATP and WTA use TennisLiveClient
+    mu: 0.033
+    alpha: 0.05
+    beta: 0.02
+    momentum_threshold: 0.15
+    max_entry_price: 0.80
+
+patterns:
+  double_bottom:
+    max_bottom_deviation_pct: 0.05
+    max_time_between_bottoms_seconds: 1800
+    min_bounce_pct: 0.015
+    breakout_confirm_pct: 0.005
+    lookback_ticks: 60
+    min_ticks_between_bottoms: 3
+
+  bull_flag:
+    min_flagpole_pct: 0.03
+    max_consolidation_ticks: 30
+    max_retrace_pct: 0.5
+    min_consolidation_ticks: 5
+    breakout_confirm_pct: 0.005
+
+  channel:
+    lookback_ticks: 40
+    min_channel_ticks: 12
+    max_slope_diff: 0.002
+    min_channel_width_pct: 0.01
+    breakout_confirm_pct: 0.005
+
+  wedge:
+    lookback_ticks: 40
+    min_wedge_ticks: 10
+    min_convergence: 0.0005
+    breakout_confirm_pct: 0.005
+
+  momentum:
+    lookback_ticks: 30
+    min_slope_pct: 0.001
+    min_ticks: 15
+
+# Learning gate — auto-skip patterns below skip_threshold, boost patterns above boost_threshold
+# (only after min_samples closed trades for that pattern × sport)
+learning:
+  enabled: true
+  min_samples: 10           # need this many closed trades before adjusting
+  skip_threshold: 0.40      # block entry if pattern win rate < 40%
+  boost_threshold: 0.60     # boost size if pattern win rate >= 60%
+  boost_multiplier: 1.25    # size multiplier when boosting (capped by risk)
+  max_size_multiplier: 1.5  # absolute ceiling on size multiplier
+
+# Kazonomics skip filters ("dick rules") — applied before every entry
+skip_filters:
+  miracle_price_threshold: 0.15      # skip YES if price < 15¢ (near-dead underdog)
+  max_entry_price_pct: 0.75          # skip YES if price >= 75¢ (avoids thin-upside chases at 76-79¢)
+  miracle_action: skip               # skip | size_down
+  miracle_size_multiplier: 0.5       # used when miracle_action=size_down
+  resistance_lookback_ticks: 20
+  resistance_touch_tolerance_pct: 0.005
+  min_resistance_tests_to_skip: 3    # stuck at resistance after N tests
+  breakout_confirm_pct: 0.005
+  strong_start_ticks: 20             # failed strong-start window
+  failed_flag_skip_ticks: 25         # bull flag never broke resistance
+
+data:
+  sqlite_path: data/prices.db
+  trading_db_path: data/trading.db
+  max_ticks_in_memory: 500
+
+logging:
+  level: INFO

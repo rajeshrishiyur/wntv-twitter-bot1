@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Bot Control — Kalshi Sports Bot{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h2>Bot Control</h2>
+    <p class="subtitle">Start and stop the trading engine from the browser</p>
+  </div>
+  <div class="header-actions">
+    <div class="mode-toggle" id="mode-toggle">
+      <button type="button" data-mode="alerts" class="alerts">Alerts</button>
+      <button type="button" data-mode="paper" class="paper">Paper</button>
+      <button type="button" data-mode="live_dry" class="live_dry" title="Real API, no real orders">Live Dry</button>
+      <button type="button" data-mode="live" class="live">Live</button>
+    </div>
+  </div>
+</div>
+
+<div id="bot-alert" class="alert alert-info" style="display:none;"></div>
+
+<div class="grid">
+  <div class="card">
+    <label>Status</label>
+    <div class="value" id="bot-status" style="font-size:1.2rem;display:flex;align-items:center;gap:8px;">
+      <span class="status-dot stopped" id="bot-dot"></span>
+      <span id="bot-status-text">Stopped</span>
+    </div>
+  </div>
+  <div class="card">
+    <label>Current Mode</label>
+    <div class="value"><span class="mode-badge {{ mode }}" id="bot-mode">{{ mode }}</span></div>
+  </div>
+  <div class="card">
+    <label>Uptime</label>
+    <div class="value" id="bot-uptime">—</div>
+  </div>
+  <div class="card">
+    <label>Last Scan</label>
+    <div class="value" id="bot-last-scan" style="font-size:1rem;">—</div>
+  </div>
+  <div class="card">
+    <label>Markets Tracked</label>
+    <div class="value" id="bot-markets">—</div>
+  </div>
+</div>
+
+<div style="display:flex;gap:12px;margin-bottom:24px;flex-wrap:wrap;">
+  <button class="btn btn-success" id="btn-start">Start Bot</button>
+  <button class="btn btn-danger" id="btn-stop" disabled>Stop Bot</button>
+</div>
+
+<div class="card" id="error-card" style="display:none;">
+  <label>Last Error</label>
+  <p id="bot-error" style="margin:8px 0 0;color:var(--live);font-size:0.9rem;"></p>
+</div>
+
+<div class="alert alert-info" style="margin-top:16px;">
+  The bot runs as a background task inside the dashboard server. Starting it here is equivalent to
+  <code>python main.py run --mode &lt;mode&gt;</code>. API credentials must be configured in <code>.env</code>.
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  async function refreshBotStatus() {
+    try {
+      const [bot, status] = await Promise.all([
+        apiGet("/api/bot/status"),
+        apiGet("/api/status"),
+      ]);
+
+      const running = bot.running;
+      document.getElementById("bot-dot").className = "status-dot " + (running ? "running" : "stopped");
+      document.getElementById("bot-status-text").textContent = running ? "Running" : "Stopped";
+      document.getElementById("bot-uptime").textContent = running ? fmtDuration(bot.uptime_seconds) : "—";
+      document.getElementById("bot-last-scan").textContent = fmtTime(bot.last_scan_at);
+      document.getElementById("bot-markets").textContent = status.markets_tracked ?? "—";
+      syncModeToggle(bot.mode);
+
+      document.getElementById("btn-start").disabled = running;
+      document.getElementById("btn-stop").disabled = !running;
+
+      const errCard = document.getElementById("error-card");
+      if (bot.last_error) {
+        errCard.style.display = "block";
+        document.getElementById("bot-error").textContent = bot.last_error;
+      } else {
+        errCard.style.display = "none";
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  document.getElementById("btn-start").addEventListener("click", async () => {
+    try {
+      await apiPost("/api/bot/start");
+      showToast("bot-alert", "Bot started", "success");
+      refreshBotStatus();
+    } catch (err) {
+      showToast("bot-alert", err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-stop").addEventListener("click", async () => {
+    try {
+      await apiPost("/api/bot/stop");
+      showToast("bot-alert", "Bot stopped", "success");
+      refreshBotStatus();
+    } catch (err) {
+      showToast("bot-alert", err.message, "error");
+    }
+  });
+
+  refreshBotStatus();
+  setInterval(refreshBotStatus, REFRESH_MS);
+</script>
+{% endblock %}

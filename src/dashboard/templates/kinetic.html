@@ -1,0 +1,236 @@
+{% extends "base.html" %}
+
+{% block title %}Kinetic Momentum - Kalshi Bot{% endblock %}
+
+{% block content %}
+<div class="row align-items-center mb-4">
+    <div class="col">
+        <h2 class="mb-0">Kinetic Momentum Engine</h2>
+        <p class="text-muted mb-0">Live Hawkes-process momentum tracking for NBA and Tennis moneyline markets.</p>
+    </div>
+    <div class="col-auto text-end">
+        <div id="feed-status" class="status-pill bg-secondary text-white d-inline-block px-3 py-1 rounded-pill small">
+            <i class="bi bi-clock-history"></i> Waiting for feed...
+        </div>
+    </div>
+</div>
+
+<div id="kinetic-container">
+    <div class="text-center py-5 text-muted">
+        <div class="spinner-border spinner-border-sm mb-2" role="status"></div>
+        <div>Loading live kinetic data...</div>
+    </div>
+</div>
+
+<template id="event-template">
+    <div class="card mb-4 totals-event">
+        <div class="card-header bg-light d-flex justify-content-between align-items-center">
+            <h5 class="mb-0 event-title">
+                <span class="away-team fw-bold">AWAY</span> @ <span class="home-team fw-bold">HOME</span>
+            </h5>
+            <div class="game-state text-end">
+                <span class="period badge bg-primary me-2">Q1</span>
+                <span class="clock font-monospace">12:00</span>
+            </div>
+        </div>
+        <div class="card-body">
+            <div class="row text-center mb-4">
+                <div class="col-4">
+                    <div class="h1 mb-0 away-score">0</div>
+                    <div class="text-muted small">Away</div>
+                </div>
+                <div class="col-4 d-flex flex-column justify-content-center">
+                    <div class="text-muted small mb-1">Momentum Advantage</div>
+                    <div class="h3 mb-0 momentum-diff font-monospace">Even</div>
+                </div>
+                <div class="col-4">
+                    <div class="h1 mb-0 home-score">0</div>
+                    <div class="text-muted small">Home</div>
+                </div>
+            </div>
+            
+            <div class="progress mb-4" style="height: 30px; font-size: 1rem;">
+                <div class="progress-bar bg-danger away-momentum-bar fw-bold" role="progressbar" style="width: 50%" aria-valuenow="50" aria-valuemin="0" aria-valuemax="100"></div>
+                <div class="progress-bar bg-success home-momentum-bar fw-bold" role="progressbar" style="width: 50%" aria-valuenow="50" aria-valuemin="0" aria-valuemax="100"></div>
+            </div>
+
+            <div class="row text-center mt-2">
+                <div class="col-6">
+                    <div class="text-muted small">Away Market YES</div>
+                    <div class="h4 away-market-price fw-bold">--</div>
+                </div>
+                <div class="col-6">
+                    <div class="text-muted small">Home Market YES</div>
+                    <div class="h4 home-market-price fw-bold">--</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</template>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let refreshInterval;
+
+function formatPrice(cents) {
+    if (cents === null || cents === undefined) return '--';
+    return (cents * 100).toFixed(1) + '¢';
+}
+
+function updateKinetic() {
+    fetch('/api/kinetic')
+        .then(res => res.json())
+        .then(data => {
+            if (!data.ok) throw new Error(data.message || 'Failed to load kinetic data');
+            
+            if (!data.enabled) {
+                document.getElementById('kinetic-container').innerHTML = `
+                    <div class="alert alert-warning">
+                        <i class="bi bi-exclamation-triangle"></i> System 4 (Kinetic Momentum) is disabled in config.yaml.
+                    </div>`;
+                return;
+            }
+
+            const container = document.getElementById('kinetic-container');
+            const template = document.getElementById('event-template');
+            
+            if (data.events.length === 0) {
+                container.innerHTML = `
+                    <div class="text-center py-5 text-muted">
+                        <i class="bi bi-moon-stars fs-1 d-block mb-3"></i>
+                        No live matches found.
+                    </div>`;
+                return;
+            }
+
+            // Clear loading state on first load
+            if (container.querySelector('.spinner-border')) {
+                container.innerHTML = '';
+            }
+
+            // Track which events we've seen to remove stale ones
+            const seenEvents = new Set();
+
+            data.events.forEach(event => {
+                seenEvents.add(event.event_ticker);
+                let card = document.getElementById(`event-${event.event_ticker}`);
+                
+                if (!card) {
+                    const clone = template.content.cloneNode(true);
+                    card = clone.querySelector('.card');
+                    card.id = `event-${event.event_ticker}`;
+                    container.appendChild(clone);
+                }
+
+                const gs = event.game_state;
+                if (!gs) return;
+
+                // Header
+                card.querySelector('.away-team').textContent = gs.away;
+                card.querySelector('.home-team').textContent = gs.home;
+                
+                const periodBadge = card.querySelector('.period');
+                periodBadge.textContent = gs.period > 4 ? `OT${gs.period - 4}` : `Q${gs.period}`;
+                
+                let clockStr = "--:--";
+                if (gs.clock_remaining !== null) {
+                    const m = Math.floor(gs.clock_remaining / 60);
+                    const s = Math.floor(gs.clock_remaining % 60);
+                    clockStr = `${m}:${s.toString().padStart(2, '0')}`;
+                }
+                card.querySelector('.clock').textContent = clockStr;
+                
+                if (gs.status === 'halftime') {
+                    periodBadge.textContent = 'HALF';
+                    periodBadge.className = 'period badge bg-warning text-dark me-2';
+                    card.querySelector('.clock').textContent = '';
+                } else if (gs.status === 'final') {
+                    periodBadge.textContent = 'FINAL';
+                    periodBadge.className = 'period badge bg-secondary me-2';
+                    card.querySelector('.clock').textContent = '';
+                } else {
+                    periodBadge.className = 'period badge bg-primary me-2';
+                }
+
+                // Scores & Math
+                card.querySelector('.away-score').textContent = gs.away_score;
+                card.querySelector('.home-score').textContent = gs.home_score;
+                
+                const diffEl = card.querySelector('.momentum-diff');
+                if (event.momentum_diff > data.threshold) {
+                    diffEl.textContent = 'HOME (Spike)';
+                    diffEl.className = 'h3 mb-0 momentum-diff text-success fw-bold';
+                } else if (event.momentum_diff < -data.threshold) {
+                    diffEl.textContent = 'AWAY (Spike)';
+                    diffEl.className = 'h3 mb-0 momentum-diff text-danger fw-bold';
+                } else if (event.momentum_diff > 0.05) {
+                    diffEl.textContent = 'Home Leaning';
+                    diffEl.className = 'h3 mb-0 momentum-diff text-success';
+                } else if (event.momentum_diff < -0.05) {
+                    diffEl.textContent = 'Away Leaning';
+                    diffEl.className = 'h3 mb-0 momentum-diff text-danger';
+                } else {
+                    diffEl.textContent = 'Even';
+                    diffEl.className = 'h3 mb-0 momentum-diff text-muted';
+                }
+
+                // Progress Bar (Visualizing Momentum)
+                const totalLambda = event.away_lambda + event.home_lambda;
+                const awayPct = totalLambda > 0 ? (event.away_lambda / totalLambda) * 100 : 50;
+                const homePct = totalLambda > 0 ? (event.home_lambda / totalLambda) * 100 : 50;
+                
+                const awayBar = card.querySelector('.away-momentum-bar');
+                const homeBar = card.querySelector('.home-momentum-bar');
+                
+                awayBar.style.width = `${awayPct}%`;
+                homeBar.style.width = `${homePct}%`;
+                
+                // Only show text if the bar is wide enough
+                awayBar.textContent = awayPct > 20 ? `${Math.round(awayPct)}%` : '';
+                homeBar.textContent = homePct > 20 ? `${Math.round(homePct)}%` : '';
+
+                // Markets
+                card.querySelector('.away-market-price').textContent = event.away_market ? formatPrice(event.away_market.yes_ask) : 'N/A';
+                card.querySelector('.home-market-price').textContent = event.home_market ? formatPrice(event.home_market.yes_ask) : 'N/A';
+            });
+
+            // Remove stale events
+            Array.from(container.children).forEach(child => {
+                if (child.id && child.id.startsWith('event-')) {
+                    const ticker = child.id.replace('event-', '');
+                    if (!seenEvents.has(ticker)) {
+                        child.remove();
+                    }
+                }
+            });
+            
+            // Update feed status
+            const feedStatus = document.getElementById('feed-status');
+            feedStatus.className = 'status-pill d-inline-block px-3 py-1 rounded-pill small bg-success text-white';
+            feedStatus.innerHTML = `<i class="bi bi-check-circle"></i> Live`;
+
+        })
+        .catch(err => {
+            console.error('Kinetic fetch error:', err);
+            const feedStatus = document.getElementById('feed-status');
+            feedStatus.className = 'status-pill d-inline-block px-3 py-1 rounded-pill small bg-danger text-white';
+            feedStatus.innerHTML = `<i class="bi bi-exclamation-triangle"></i> Error`;
+        });
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    updateKinetic();
+    refreshInterval = setInterval(updateKinetic, {{ refresh_seconds * 1000 }});
+});
+
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        clearInterval(refreshInterval);
+    } else {
+        updateKinetic();
+        refreshInterval = setInterval(updateKinetic, {{ refresh_seconds * 1000 }});
+    }
+});
+</script>
+{% endblock %}

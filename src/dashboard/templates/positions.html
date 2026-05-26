@@ -1,0 +1,228 @@
+{% extends "base.html" %}
+{% block title %}Positions & History — Kalshi Sports Bot{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h2>Positions &amp; History</h2>
+    <p class="subtitle">Open positions and full trade history</p>
+  </div>
+</div>
+
+<section>
+  <h3>Open Positions</h3>
+  <div id="position-cards" class="position-cards"></div>
+  <details class="positions-table-toggle">
+    <summary>Show details table</summary>
+  <table>
+    <thead>
+      <tr>
+        <th>Ticker</th><th>Side</th><th>Qty</th>
+        <th>Entry</th><th>Current</th><th>Unrealized P&amp;L</th><th></th>
+      </tr>
+    </thead>
+    <tbody id="positions-body">
+      <tr><td colspan="7" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+  </details>
+</section>
+
+<section>
+  <h3>Trade History</h3>
+  <div class="filters">
+    <div class="filter-group">
+      <label>Ticker</label>
+      <input type="text" id="filter-ticker" placeholder="e.g. KXNBA">
+    </div>
+    <div class="filter-group">
+      <label>Mode</label>
+      <select id="filter-mode">
+        <option value="">All</option>
+        <option value="alerts">Alerts</option>
+        <option value="paper">Paper</option>
+        <option value="live">Live</option>
+      </select>
+    </div>
+    <div class="filter-group">
+      <label>Action</label>
+      <select id="filter-action">
+        <option value="">All</option>
+        <option value="buy">Buy</option>
+        <option value="sell">Sell</option>
+      </select>
+    </div>
+    <button class="btn btn-primary" id="apply-filters">Apply Filters</button>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>Time</th><th>Ticker</th><th>Action</th><th>Side</th>
+        <th>Qty</th><th>Price</th><th>P&amp;L</th><th>Mode</th><th>Signal</th>
+      </tr>
+    </thead>
+    <tbody id="trades-body">
+      <tr><td colspan="9" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  function renderPositionCard(p) {
+    const posKey = `${p.ticker}:${p.side}`;
+    const entry = p.entry_price || 0;
+    const current = p.current_price || 0;
+    const peak = (p.side === "yes")
+        ? Math.max(entry, current, p.peak_price || 0)
+        : Math.min(entry, current, p.trough_price || 1);
+    // Visualize as 0¢ → 100¢ rail with markers for entry, current, peak.
+    const pctEntry = Math.max(0, Math.min(100, entry * 100));
+    const pctCurrent = Math.max(0, Math.min(100, current * 100));
+    const pctPeak = Math.max(0, Math.min(100, peak * 100));
+    const profit = p.side === "yes" ? (current - entry) : (entry - current);
+    const profitClass = profit >= 0 ? "positive" : "negative";
+    const profitSign = profit >= 0 ? "+" : "";
+
+    // Estimate exit floors visually (5¢ above entry = breakeven, 10¢ = lock-in)
+    const breakevenPct = pctEntry;
+    const lockInPct = p.side === "yes"
+        ? Math.min(100, (entry + 0.05) * 100)
+        : Math.max(0, (entry - 0.05) * 100);
+
+    return `
+      <div class="pos-card">
+        <div class="pos-card-header">
+          <div class="pos-card-title">
+            <div class="pos-match-name">${p.title || p.ticker}</div>
+            <code class="pos-ticker">${p.ticker}</code>
+          </div>
+          <div class="pos-card-meta">
+            <span class="side-badge side-${p.side}">${p.side.toUpperCase()}</span>
+            <span class="qty-badge">${p.count} × $1</span>
+          </div>
+        </div>
+
+        <div class="pos-card-prices">
+          <div class="pos-stat">
+            <label>Entry</label>
+            <span>${fmtPrice(entry)}</span>
+          </div>
+          <div class="pos-stat">
+            <label>Current</label>
+            <span class="${profitClass}">${fmtPrice(current)}</span>
+          </div>
+          <div class="pos-stat">
+            <label>${p.side === "yes" ? "Peak" : "Trough"}</label>
+            <span>${fmtPrice(peak)}</span>
+          </div>
+          <div class="pos-stat">
+            <label>Unrealized</label>
+            <span class="${profitClass} pnl-big">${profitSign}${fmtMoney(profit * p.count).replace('-','-').replace('$','$')}</span>
+          </div>
+        </div>
+
+        <div class="pos-rail-wrap">
+          <div class="pos-rail">
+            <div class="rail-marker rail-breakeven" style="left:${breakevenPct}%" title="Entry / breakeven"></div>
+            <div class="rail-marker rail-lockin" style="left:${lockInPct}%" title="Lock-in zone"></div>
+            <div class="rail-marker rail-peak" style="left:${pctPeak}%" title="Peak ${fmtPrice(peak)}"></div>
+            <div class="rail-marker rail-current ${profitClass}" style="left:${pctCurrent}%" title="Current ${fmtPrice(current)}"></div>
+          </div>
+          <div class="rail-labels">
+            <span>0¢</span><span>25¢</span><span>50¢</span><span>75¢</span><span>$1.00</span>
+          </div>
+          <div class="rail-legend">
+            <span><span class="dot rail-breakeven-dot"></span> entry</span>
+            <span><span class="dot rail-lockin-dot"></span> lock-in</span>
+            <span><span class="dot rail-peak-dot"></span> peak</span>
+            <span><span class="dot rail-current-dot ${profitClass}"></span> live</span>
+          </div>
+        </div>
+
+        <div class="pos-card-actions">
+          <button class="btn btn-danger btn-sm close-pos-btn" data-pos-key="${posKey}">Close position</button>
+        </div>
+      </div>`;
+  }
+
+  async function loadPositions() {
+    const data = await apiGet("/api/status");
+    const positions = data.positions || [];
+    const cardsEl = document.getElementById("position-cards");
+    if (positions.length === 0) {
+      cardsEl.innerHTML = `<div class="empty-positions">No open positions — bot is waiting for signals</div>`;
+    } else {
+      cardsEl.innerHTML = positions.map(renderPositionCard).join("");
+    }
+    const rows = positions.map(p => {
+      const posKey = `${p.ticker}:${p.side}`;
+      const peak = p.peak_price ? ` peak ${fmtPrice(p.peak_price)}` : "";
+      return `
+      <tr>
+        <td>${fmtMarket(p.ticker, p.title)}</td>
+        <td>${p.side}</td>
+        <td>${p.count}</td>
+        <td>${fmtPrice(p.entry_price)}<div class="muted-sub">${peak}</div></td>
+        <td>${fmtPrice(p.current_price)}</td>
+        <td class="${pnlClass(p.unrealized_pnl)}">${fmtMoney(p.unrealized_pnl)}</td>
+        <td><button class="btn btn-danger btn-sm close-pos-btn" data-pos-key="${posKey}">Close</button></td>
+      </tr>`;
+    }).join("");
+    renderTable(document.getElementById("positions-body"), rows, "No open positions", 7);
+    document.querySelectorAll(".close-pos-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const posKey = btn.getAttribute("data-pos-key");
+        if (!confirm(`Close position ${posKey} at current market price?`)) return;
+        btn.disabled = true;
+        btn.textContent = "Closing…";
+        try {
+          const res = await fetch(`/api/positions/${encodeURIComponent(posKey)}/close`, {
+            method: "POST",
+          });
+          const body = await res.json();
+          if (!res.ok) throw new Error(body.detail || "close failed");
+          alert(`Closed ${body.ticker} @ ${body.exit_price?.toFixed(4) || "?"} → P&L $${(body.pnl || 0).toFixed(4)}`);
+          loadPositions();
+          loadTrades();
+        } catch (err) {
+          alert(`Failed to close: ${err.message}`);
+          btn.disabled = false;
+          btn.textContent = "Close";
+        }
+      });
+    });
+  }
+
+  async function loadTrades() {
+    const params = new URLSearchParams({ limit: "200" });
+    const ticker = document.getElementById("filter-ticker").value.trim();
+    const mode = document.getElementById("filter-mode").value;
+    const action = document.getElementById("filter-action").value;
+    if (ticker) params.set("ticker", ticker);
+    if (mode) params.set("mode", mode);
+    if (action) params.set("action", action);
+
+    const data = await apiGet("/api/trades?" + params);
+    const rows = (data.trades || []).map(t => `
+      <tr>
+        <td>${fmtTime(t.timestamp)}</td>
+        <td>${fmtMarket(t.ticker, t.title)}</td>
+        <td>${t.action}</td>
+        <td>${t.side}</td>
+        <td>${t.count}</td>
+        <td>${fmtPrice(t.price)}</td>
+        <td class="${pnlClass(t.pnl)}">${t.pnl ? fmtMoney(t.pnl) : "—"}</td>
+        <td>${t.mode}</td>
+        <td>${t.signal_type || "—"}</td>
+      </tr>`).join("");
+    renderTable(document.getElementById("trades-body"), rows, "No trades match filters", 9);
+  }
+
+  document.getElementById("apply-filters").addEventListener("click", loadTrades);
+  loadPositions();
+  loadTrades();
+  setInterval(loadPositions, REFRESH_MS);
+</script>
+{% endblock %}

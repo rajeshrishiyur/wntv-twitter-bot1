@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}Kalshi Sports Bot{% endblock %}</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script>window.DASHBOARD_REFRESH_SECONDS = {{ refresh_seconds }};</script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <h1>Kalshi Sports Bot</h1>
+        <p>NBA + ATP + IPL · System 1</p>
+      </div>
+      <nav>
+        <a href="/" class="nav-link{% if active_page == 'dashboard' %} active{% endif %}">Dashboard</a>
+            <a href="/markets" class="nav-link{% if active_page == 'markets' %} active{% endif %}">Markets</a>
+            <a href="/totals" class="nav-link{% if active_page == 'totals' %} active{% endif %}">Totals</a>
+            <a href="/kinetic" class="nav-link{% if active_page == 'kinetic' %} active{% endif %}">Kinetic Momentum</a>
+            <a href="/positions" class="nav-link{% if active_page == 'positions' %} active{% endif %}">Positions</a>
+        <a href="/signals" class="nav-link{% if active_page == 'signals' %} active{% endif %}">Signals</a>
+        <a href="/bot" class="nav-link{% if active_page == 'bot' %} active{% endif %}">Bot Control</a>
+        <a href="/settings" class="nav-link{% if active_page == 'settings' %} active{% endif %}">Settings</a>
+      </nav>
+      <div class="sidebar-status">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+          <span class="status-dot stopped" id="sidebar-bot-dot"></span>
+          <span id="sidebar-bot-label" style="font-size:0.85rem;color:var(--muted);">Bot stopped</span>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      {% if mode == 'paper' %}
+      <div class="alert alert-warning text-center fw-bold mb-4" style="border-radius: 0; margin-top: -1.5rem; margin-left: -1.5rem; margin-right: -1.5rem; padding: 10px; background-color: #ffc107; color: #000;">
+        <i class="bi bi-shield-check"></i> PAPER TRADING MODE — NO REAL MONEY AT RISK
+      </div>
+      {% elif mode == 'live' %}
+      <div class="alert alert-danger text-center fw-bold mb-4" style="border-radius: 0; margin-top: -1.5rem; margin-left: -1.5rem; margin-right: -1.5rem; padding: 10px; background-color: #dc3545; color: #fff;">
+        <i class="bi bi-exclamation-triangle-fill"></i> LIVE TRADING MODE — REAL MONEY AT RISK
+      </div>
+      {% endif %}
+      
+      <div id="toast" class="alert alert-info" style="display:none;"></div>
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+
+  <div class="modal-overlay" id="live-modal">
+    <div class="modal">
+      <h3>Enable Live Trading?</h3>
+      <p>
+        Live mode places <strong>real orders</strong> on Kalshi using your account.
+        Requires <code>LIVE_ENABLED=true</code> in your <code>.env</code> file.
+        Only proceed if you understand the financial risk.
+      </p>
+      <div class="modal-actions">
+        <button class="btn" id="live-cancel">Cancel</button>
+        <button class="btn btn-danger" id="live-confirm">Enable Live</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/app.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

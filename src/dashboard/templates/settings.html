@@ -1,0 +1,253 @@
+{% extends "base.html" %}
+{% block title %}Settings — Kalshi Sports Bot{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h2>Settings</h2>
+    <p class="subtitle">Manage Kalshi API credentials and switch between Demo / Prod environments</p>
+  </div>
+</div>
+
+<div id="settings-alert" class="alert alert-info" style="display:none;"></div>
+
+<section>
+  <h3>Active Environment</h3>
+  <p class="muted">The bot will connect to this environment when started. Switching requires a bot restart.</p>
+  <div class="env-toggle" id="env-toggle">
+    <button class="env-btn" data-env="demo">DEMO <span class="env-status" id="status-demo">—</span></button>
+    <button class="env-btn" data-env="prod">PROD <span class="env-status" id="status-prod">—</span></button>
+  </div>
+  <div class="setting-row" style="margin-top:12px;">
+    <span class="setting-label">Live Trading Enabled (real money)</span>
+    <span class="setting-value" id="cfg-live">—</span>
+  </div>
+</section>
+
+<section style="margin-top:24px;">
+  <h3>Credentials</h3>
+  <p class="muted">
+    API keys are stored in <code>~/.kalshi/credentials.json</code> with private keys
+    saved as <code>~/.kalshi/{env}_key.pem</code> (mode 0600). They never leave your machine.
+  </p>
+
+  <div class="creds-grid">
+    <!-- DEMO card -->
+    <div class="card creds-card" data-env="demo">
+      <div class="creds-card-header">
+        <h4>DEMO Environment</h4>
+        <span class="creds-status" id="creds-status-demo">—</span>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">API Key ID</span>
+        <span class="setting-value" id="hint-demo">—</span>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">Private Key</span>
+        <span class="setting-value" id="keyfile-demo">—</span>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">Last Updated</span>
+        <span class="setting-value" id="updated-demo">—</span>
+      </div>
+      <div class="creds-actions">
+        <button class="btn btn-primary btn-sm edit-creds" data-env="demo">Edit / Update</button>
+        <button class="btn btn-secondary btn-sm test-creds" data-env="demo">Test Connection</button>
+        <button class="btn btn-danger btn-sm delete-creds" data-env="demo">Remove</button>
+      </div>
+    </div>
+
+    <!-- PROD card -->
+    <div class="card creds-card" data-env="prod">
+      <div class="creds-card-header">
+        <h4>PROD Environment <span class="warning-badge">REAL MONEY</span></h4>
+        <span class="creds-status" id="creds-status-prod">—</span>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">API Key ID</span>
+        <span class="setting-value" id="hint-prod">—</span>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">Private Key</span>
+        <span class="setting-value" id="keyfile-prod">—</span>
+      </div>
+      <div class="setting-row">
+        <span class="setting-label">Last Updated</span>
+        <span class="setting-value" id="updated-prod">—</span>
+      </div>
+      <div class="creds-actions">
+        <button class="btn btn-primary btn-sm edit-creds" data-env="prod">Edit / Update</button>
+        <button class="btn btn-secondary btn-sm test-creds" data-env="prod">Test Connection</button>
+        <button class="btn btn-danger btn-sm delete-creds" data-env="prod">Remove</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Modal for editing credentials -->
+<div class="modal-overlay" id="creds-modal" style="display:none;">
+  <div class="modal">
+    <div class="modal-header">
+      <h3>Set <span id="modal-env">DEMO</span> Credentials</h3>
+      <button class="modal-close" id="modal-close">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted small">
+        Get these from <a href="https://kalshi.com/account/profile" target="_blank" rel="noopener">kalshi.com/account/profile</a>.
+        The API Key ID is shown alongside the key; the private key is downloaded as a PEM file when you create the key.
+      </p>
+      <div class="form-field">
+        <label for="api-key-input">API Key ID</label>
+        <input type="text" id="api-key-input" placeholder="e.g. abc12345-678f-..." autocomplete="off" spellcheck="false">
+      </div>
+      <div class="form-field">
+        <label for="private-key-input">
+          Private Key (PEM)
+          <span class="hint">Paste the full contents of the .pem file, including BEGIN/END lines</span>
+        </label>
+        <textarea id="private-key-input" rows="10" placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;...&#10;-----END RSA PRIVATE KEY-----" autocomplete="off" spellcheck="false"></textarea>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" id="modal-cancel">Cancel</button>
+      <button class="btn btn-primary" id="modal-save">Save Credentials</button>
+    </div>
+  </div>
+</div>
+
+<div class="card" id="test-result-card" style="margin-top:16px;display:none;">
+  <h3 style="margin:0 0 12px;font-size:1rem;">Connection Test Result</h3>
+  <pre id="test-output" style="margin:0;font-size:0.85rem;color:var(--muted);white-space:pre-wrap;"></pre>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+  let currentEditEnv = null;
+
+  async function loadCredentials() {
+    const data = await apiGet("/api/credentials");
+    const settings = await apiGet("/api/settings");
+    const activeEnv = data.active_env || "demo";
+
+    // Active env toggle
+    document.querySelectorAll(".env-btn").forEach(btn => {
+      const env = btn.dataset.env;
+      btn.classList.toggle("active", env === activeEnv);
+    });
+
+    document.getElementById("cfg-live").innerHTML = settings.live_enabled
+      ? `<span class="badge-ok">Enabled</span>`
+      : `<span class="badge-err">Disabled (safe default — set LIVE_ENABLED=true in .env)</span>`;
+
+    // Per-env credentials cards
+    for (const env of ["demo", "prod"]) {
+      const e = data.envs[env] || {};
+      const isActive = env === activeEnv;
+      document.getElementById(`status-${env}`).textContent = isActive ? "✓ active" : "";
+
+      const statusBadge = e.configured
+        ? `<span class="badge-ok">Configured</span>`
+        : `<span class="badge-err">Not set</span>`;
+      document.getElementById(`creds-status-${env}`).innerHTML = statusBadge;
+      document.getElementById(`hint-${env}`).textContent = e.api_key_hint || "—";
+      document.getElementById(`keyfile-${env}`).textContent = e.private_key_present
+        ? `Present${e.source === "ui" ? " (managed by dashboard)" : " (from .env)"}`
+        : "Missing";
+      document.getElementById(`updated-${env}`).textContent = e.updated_at
+        ? new Date(e.updated_at * 1000).toLocaleString()
+        : (e.source === ".env" ? "from .env file" : "—");
+    }
+  }
+
+  document.querySelectorAll(".env-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const env = btn.dataset.env;
+      try {
+        const data = await apiPost("/api/credentials/active", { env });
+        showToast("settings-alert", data.message, "success");
+        await loadCredentials();
+      } catch (err) {
+        showToast("settings-alert", err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll(".edit-creds").forEach(btn => {
+    btn.addEventListener("click", () => {
+      currentEditEnv = btn.dataset.env;
+      document.getElementById("modal-env").textContent = currentEditEnv.toUpperCase();
+      document.getElementById("api-key-input").value = "";
+      document.getElementById("private-key-input").value = "";
+      document.getElementById("creds-modal").style.display = "flex";
+    });
+  });
+
+  document.getElementById("modal-close").addEventListener("click", closeModal);
+  document.getElementById("modal-cancel").addEventListener("click", closeModal);
+  function closeModal() {
+    document.getElementById("creds-modal").style.display = "none";
+    currentEditEnv = null;
+  }
+
+  document.getElementById("modal-save").addEventListener("click", async () => {
+    if (!currentEditEnv) return;
+    const apiKey = document.getElementById("api-key-input").value.trim();
+    const pem = document.getElementById("private-key-input").value.trim();
+    if (!apiKey || !pem) {
+      showToast("settings-alert", "Both API Key ID and Private Key are required", "error");
+      return;
+    }
+    try {
+      const data = await apiPost(`/api/credentials/${currentEditEnv}`, {
+        api_key_id: apiKey, private_key_pem: pem,
+      });
+      showToast("settings-alert", data.message, "success");
+      closeModal();
+      await loadCredentials();
+    } catch (err) {
+      showToast("settings-alert", err.message, "error");
+    }
+  });
+
+  document.querySelectorAll(".test-creds").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const env = btn.dataset.env;
+      btn.disabled = true;
+      const orig = btn.textContent;
+      btn.textContent = "Testing…";
+      try {
+        const resp = await fetch(`/api/credentials/${env}/test`, { method: "POST" });
+        const data = await resp.json();
+        document.getElementById("test-result-card").style.display = "block";
+        document.getElementById("test-output").textContent = JSON.stringify(data, null, 2);
+        showToast("settings-alert", data.message, data.ok ? "success" : "error");
+      } catch (err) {
+        showToast("settings-alert", err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+  });
+
+  document.querySelectorAll(".delete-creds").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const env = btn.dataset.env;
+      if (!confirm(`Remove ${env.toUpperCase()} credentials? The PEM file will be deleted.`)) return;
+      try {
+        const resp = await fetch(`/api/credentials/${env}`, { method: "DELETE" });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "Failed to delete");
+        showToast("settings-alert", data.message, "success");
+        await loadCredentials();
+      } catch (err) {
+        showToast("settings-alert", err.message, "error");
+      }
+    });
+  });
+
+  loadCredentials();
+</script>
+{% endblock %}

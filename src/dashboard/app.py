@@ -1,0 +1,420 @@
+"""Local web dashboard for bankroll, PnL, positions, and signals."""
+
+from __future__ import annotations
+
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator, Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
+
+from src.dashboard.balance_sync import balance_poll_loop, refresh_kalshi_balance
+from src.dashboard.bot_manager import BotManager, connection_status
+from src.data.trading_store import TradingStore
+
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+REFRESH_SECONDS = int(os.getenv("DASHBOARD_REFRESH_SECONDS", "5"))
+
+
+class ModeRequest(BaseModel):
+    mode: str = Field(..., pattern="^(alerts|paper|live)$")
+    confirm_live: bool = False
+
+
+def create_app(
+    store: Optional[TradingStore] = None,
+    config: Optional[dict[str, Any]] = None,
+    config_path: Optional[str] = None,
+) -> FastAPI:
+    data_cfg = (config or {}).get("data", {})
+    trading_cfg = (config or {}).get("trading", {})
+    db_path = data_cfg.get("trading_db_path", "data/trading.db")
+    initial_bankroll = float(trading_cfg.get("initial_bankroll", 1000.0))
+
+    _store = store or TradingStore(sqlite_path=db_path, initial_bankroll=initial_bankroll)
+    _owns_store = store is None
+    _config = config or {}
+    _bot = BotManager(config=_config, store=_store, config_path=config_path)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        import asyncio
+
+        dashboard_cfg = _config.get("dashboard", {})
+        balance_interval = float(dashboard_cfg.get("balance_refresh_seconds", 10))
+        refresh_kalshi_balance(_store, _config, force=True, min_interval_seconds=0)
+        balance_task = asyncio.create_task(
+            balance_poll_loop(_store, _config, interval_seconds=balance_interval)
+        )
+        yield
+        balance_task.cancel()
+        try:
+            await balance_task
+        except asyncio.CancelledError:
+            pass
+        if _bot.is_running:
+            await _bot.stop()
+        if _owns_store:
+            _store.close()
+
+    app = FastAPI(title="Kalshi Sports Bot Dashboard", version="2.0.0", lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+    def page_context(active: str) -> dict[str, Any]:
+        return {
+            "active_page": active,
+            "refresh_seconds": REFRESH_SECONDS,
+            "mode": _bot.mode,
+        }
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "dashboard.html", page_context("dashboard")
+        )
+
+    @app.get("/markets", response_class=HTMLResponse)
+    async def markets_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "markets.html", page_context("markets")
+        )
+
+    @app.get("/positions", response_class=HTMLResponse)
+    async def positions_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "positions.html", page_context("positions")
+        )
+
+    @app.get("/signals", response_class=HTMLResponse)
+    async def signals_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "signals.html", page_context("signals")
+        )
+
+    @app.get("/settings", response_class=HTMLResponse)
+    async def settings_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "settings.html", page_context("settings")
+        )
+
+    @app.get("/bot", response_class=HTMLResponse)
+    async def bot_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "bot.html", page_context("bot")
+        )
+
+    @app.get("/api/status")
+    async def api_status() -> JSONResponse:
+        dashboard_cfg = _config.get("dashboard", {})
+        balance_interval = float(dashboard_cfg.get("balance_refresh_seconds", 10))
+        refresh_kalshi_balance(
+            _store,
+            _config,
+            min_interval_seconds=balance_interval,
+        )
+        data = _store.snapshot()
+        data["bot"] = _bot.status()
+        data["connection"] = connection_status(_config)
+        return JSONResponse(data)
+
+    @app.post("/api/balance/refresh")
+    async def api_balance_refresh() -> JSONResponse:
+        balance = refresh_kalshi_balance(_store, _config, force=True, min_interval_seconds=0)
+        if balance is None:
+            err = _store.get_state("kalshi_balance_error") or "Unable to fetch Kalshi balance"
+            return JSONResponse({"ok": False, "message": err}, status_code=400)
+        return JSONResponse({"ok": True, "balance_dollars": balance})
+
+    @app.get("/api/bot/status")
+    async def api_bot_status() -> JSONResponse:
+        return JSONResponse(_bot.status())
+
+    @app.post("/api/bot/start")
+    async def api_bot_start() -> JSONResponse:
+        try:
+            status = await _bot.start()
+            return JSONResponse({"ok": True, **status})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/bot/stop")
+    async def api_bot_stop() -> JSONResponse:
+        status = await _bot.stop()
+        return JSONResponse({"ok": True, **status})
+
+    @app.post("/api/positions/{pos_key:path}/close")
+    async def api_close_position(pos_key: str) -> JSONResponse:
+        try:
+            result = await _bot.close_position(pos_key, reason="manual close (dashboard)")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not result.get("ok"):
+            raise HTTPException(status_code=404, detail=result.get("error", "close failed"))
+        return JSONResponse(result)
+
+    @app.get("/api/mode")
+    async def api_get_mode() -> JSONResponse:
+        info = connection_status(_config)
+        return JSONResponse({
+            "mode": _bot.mode,
+            "live_enabled": info["live_enabled"],
+            "bot_running": _bot.is_running,
+        })
+
+    @app.post("/api/mode")
+    async def api_set_mode(body: ModeRequest) -> JSONResponse:
+        if body.mode == "live":
+            if not body.confirm_live:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Live mode requires confirm_live=true",
+                )
+            if not connection_status(_config)["live_enabled"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Live mode requires LIVE_ENABLED=true in .env",
+                )
+        try:
+            _bot.set_mode(body.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        restarted = False
+        if _bot.is_running:
+            await _bot.restart()
+            restarted = True
+
+        return JSONResponse({
+            "ok": True,
+            "mode": _bot.mode,
+            "restarted": restarted,
+        })
+
+    @app.get("/api/markets")
+    async def api_markets() -> JSONResponse:
+        try:
+            markets = _bot.scan_markets()
+            return JSONResponse({"ok": True, "markets": markets, "count": len(markets)})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/totals")
+    async def api_totals() -> JSONResponse:
+        """NBA totals strike-ladder snapshot with model fair values + edges.
+
+        Returns ``{enabled, min_edge, feed_source, feed_age_seconds, events:[{
+            event_ticker, game_state, strikes: [{strike, fair_p, edge_yes, ...}]
+        }]}``. The dashboard's Totals tab calls this on the ``REFRESH_SECONDS``
+        cadence.
+        """
+        try:
+            payload = _bot.totals_snapshot()
+            return JSONResponse({"ok": True, **payload})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/kinetic")
+    async def api_kinetic() -> JSONResponse:
+        """NBA kinetic momentum snapshot."""
+        try:
+            payload = _bot.kinetic_snapshot()
+            return JSONResponse({"ok": True, **payload})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/totals", response_class=HTMLResponse)
+    async def totals_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "totals.html", page_context("totals")
+        )
+
+    @app.get("/kinetic", response_class=HTMLResponse)
+    async def kinetic_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request, "kinetic.html", page_context("kinetic")
+        )
+
+    @app.get("/api/settings")
+    async def api_settings() -> JSONResponse:
+        return JSONResponse(connection_status(_config))
+
+    @app.post("/api/settings/test")
+    async def api_test_connection() -> JSONResponse:
+        result = await _bot.test_connection()
+        status = 200 if result.get("ok") else 400
+        return JSONResponse(result, status_code=status)
+
+    @app.get("/api/credentials")
+    async def api_credentials() -> JSONResponse:
+        from src.kalshi import credentials as creds_mod
+        return JSONResponse(creds_mod.status_payload())
+
+    @app.post("/api/credentials/{env}")
+    async def api_save_credentials(env: str, body: dict) -> JSONResponse:
+        """Save (api_key_id, private_key_pem) for an environment.
+
+        Body: {"api_key_id": "...", "private_key_pem": "-----BEGIN ..."}
+        The PEM is written to ~/.kalshi/{env}_key.pem with mode 0600.
+        """
+        from src.kalshi import credentials as creds_mod
+        try:
+            saved = creds_mod.save(
+                env=env,
+                api_key_id=str(body.get("api_key_id", "")),
+                private_key_pem=str(body.get("private_key_pem", "")),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({
+            "ok": True,
+            "env": saved.env,
+            "api_key_hint": saved.api_key_hint,
+            "private_key_path": saved.private_key_path,
+            "message": f"Saved {env.upper()} credentials",
+        })
+
+    @app.delete("/api/credentials/{env}")
+    async def api_delete_credentials(env: str) -> JSONResponse:
+        from src.kalshi import credentials as creds_mod
+        removed = creds_mod.delete(env)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"No credentials stored for {env}")
+        return JSONResponse({"ok": True, "message": f"Removed {env.upper()} credentials"})
+
+    @app.post("/api/credentials/active")
+    async def api_set_active_env(body: dict) -> JSONResponse:
+        """Switch the active environment. The bot will reconnect on next start."""
+        from src.kalshi import credentials as creds_mod
+        env = str(body.get("env", ""))
+        try:
+            creds_mod.set_active_env(env)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({
+            "ok": True,
+            "active_env": env,
+            "message": f"Active environment set to {env.upper()}. Restart the bot to apply.",
+        })
+
+    @app.post("/api/credentials/{env}/test")
+    async def api_test_env_credentials(env: str) -> JSONResponse:
+        """Test connection for a specific environment without changing the active one."""
+        from src.kalshi import credentials as creds_mod
+        from src.kalshi.client import KalshiClient
+        try:
+            stored = creds_mod.get(env)
+            if stored is None or not stored.configured:
+                raise ValueError(f"No credentials configured for {env}")
+            api_cfg = _config.get("kalshi_api", {})
+            client = KalshiClient(
+                api_key_id=stored.api_key_id,
+                private_key_path=stored.private_key_path,
+                env=env,
+                min_request_interval=float(api_cfg.get("min_request_interval_seconds", 0.35)),
+                max_retries=int(api_cfg.get("max_retries", 4)),
+            )
+            bal = client.get_balance()
+            return JSONResponse({
+                "ok": True,
+                "env": env,
+                "balance_cents": float(bal.get("balance", 0)),
+                "balance_dollars": round(float(bal.get("balance", 0)) / 100.0, 2),
+                "message": f"{env.upper()} connection OK",
+            })
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "env": env, "message": str(exc)},
+                status_code=400,
+            )
+
+    @app.get("/api/trades")
+    async def api_trades(
+        limit: int = Query(100, ge=1, le=500),
+        ticker: Optional[str] = None,
+        mode: Optional[str] = None,
+        action: Optional[str] = None,
+    ) -> JSONResponse:
+        trades = _store.list_trades(limit=limit, ticker=ticker, mode=mode, action=action)
+        titles = _store.get_market_titles([t.ticker for t in trades])
+        return JSONResponse({
+            "trades": [
+                {
+                    "trade_id": t.trade_id,
+                    "ticker": t.ticker,
+                    "title": titles.get(t.ticker, ""),
+                    "side": t.side,
+                    "action": t.action,
+                    "count": t.count,
+                    "price": round(t.price, 4),
+                    "pnl": round(t.pnl, 4),
+                    "timestamp": t.timestamp,
+                    "mode": t.mode,
+                    "signal_type": t.signal_type,
+                    "reason": t.reason,
+                }
+                for t in trades
+            ],
+            "count": len(trades),
+        })
+
+    @app.get("/api/signals")
+    async def api_signals(
+        limit: int = Query(100, ge=1, le=500),
+        ticker: Optional[str] = None,
+        pattern_type: Optional[str] = None,
+        signal_type: Optional[str] = None,
+    ) -> JSONResponse:
+        signals = _store.list_signals(
+            limit=limit,
+            ticker=ticker,
+            pattern_type=pattern_type,
+            signal_type=signal_type,
+        )
+        titles = _store.get_market_titles([s.ticker for s in signals])
+        return JSONResponse({
+            "signals": [
+                {
+                    "signal_id": s.signal_id,
+                    "ticker": s.ticker,
+                    "title": titles.get(s.ticker, ""),
+                    "signal_type": s.signal_type,
+                    "side": s.side,
+                    "price": round(s.price, 4),
+                    "reason": s.reason,
+                    "pattern_type": s.pattern_type,
+                    "timestamp": s.timestamp,
+                    "mode": s.mode,
+                }
+                for s in signals
+            ],
+            "count": len(signals),
+        })
+
+    @app.get("/api/learning/stats")
+    async def api_learning_stats() -> JSONResponse:
+        from src.trading.learning_gate import LearningGate
+
+        stats = _store.get_pattern_stats()
+        gate = LearningGate.from_config(_config, store=_store)
+        return JSONResponse(
+            {
+                "pattern_stats": stats,
+                "count": len(stats),
+                "thresholds": gate.thresholds(),
+            }
+        )
+
+    return app

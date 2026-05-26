@@ -1,0 +1,190 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Kalshi Sports Bot{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h2>Dashboard</h2>
+    <p class="subtitle">Bankroll, P&amp;L, positions, and recent activity</p>
+  </div>
+  <div class="header-actions">
+    <div class="mode-toggle" id="mode-toggle">
+      <button type="button" data-mode="alerts" class="alerts">Alerts</button>
+      <button type="button" data-mode="paper" class="paper">Paper</button>
+      <button type="button" data-mode="live_dry" class="live_dry" title="Real API, no real orders">Live Dry</button>
+      <button type="button" data-mode="live" class="live">Live</button>
+    </div>
+    <span class="mode-badge {{ mode }}" id="header-mode">{{ mode }}</span>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <label>Account Balance</label>
+    <div class="value" id="kalshi-balance">—</div>
+    <div class="card-sub" id="balance-updated">Auto-updating from Kalshi…</div>
+  </div>
+  <div class="card">
+    <label>Total P&amp;L</label>
+    <div class="value" id="total-pnl">—</div>
+  </div>
+  <div class="card">
+    <label>Realized P&amp;L</label>
+    <div class="value" id="realized-pnl">—</div>
+  </div>
+  <div class="card">
+    <label>Unrealized P&amp;L</label>
+    <div class="value" id="unrealized-pnl">—</div>
+  </div>
+  <div class="card">
+    <label>Exposure</label>
+    <div class="value" id="exposure">—</div>
+  </div>
+  <div class="card">
+    <label>Open Positions</label>
+    <div class="value" id="open-positions">—</div>
+  </div>
+</div>
+
+<section>
+  <h3>Open Positions</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Ticker</th><th>Side</th><th>Qty</th>
+        <th>Entry</th><th>Current</th><th>Unrealized P&amp;L</th>
+      </tr>
+    </thead>
+    <tbody id="positions-body">
+      <tr><td colspan="6" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h3>Recent Trades</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Time</th><th>Ticker</th><th>Action</th><th>Side</th>
+        <th>Qty</th><th>Price</th><th>P&amp;L</th>
+      </tr>
+    </thead>
+    <tbody id="trades-body">
+      <tr><td colspan="7" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h3>Recent Signals</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Time</th><th>Type</th><th>Ticker</th><th>Side</th>
+        <th>Price</th><th>Pattern</th><th>Reason</th>
+      </tr>
+    </thead>
+    <tbody id="signals-body">
+      <tr><td colspan="7" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<footer class="page-footer" id="updated">Last updated: —</footer>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  async function refreshDashboard() {
+    try {
+      const data = await apiGet("/api/status");
+      syncModeToggle(data.mode);
+      const balanceEl = document.getElementById("kalshi-balance");
+      const balanceLabel = document.querySelector('label[for="kalshi-balance"], .card label');
+      const balanceUpdated = document.getElementById("balance-updated");
+      const isLive = (data.mode || "").toLowerCase() === "live";
+
+      if (isLive) {
+        // Show real Kalshi account balance
+        if (data.kalshi_balance != null) {
+          balanceEl.textContent = fmtMoney(data.kalshi_balance);
+        } else {
+          balanceEl.textContent = "—";
+        }
+        balanceEl.className = "value";
+        if (data.balance_updated_at) {
+          balanceUpdated.textContent = "Kalshi balance · updated " + new Date(data.balance_updated_at * 1000).toLocaleString();
+        } else if (data.balance_error) {
+          balanceUpdated.textContent = "Kalshi balance · fetch failed";
+        } else {
+          balanceUpdated.textContent = "Kalshi balance · fetching…";
+        }
+      } else {
+        // Paper/alerts: show virtual bankroll (initial + realized + unrealized)
+        balanceEl.textContent = fmtMoney(data.bankroll);
+        balanceEl.className = "value";
+        const initLabel = data.initial_bankroll != null ? ` (started $${fmtMoney(data.initial_bankroll).replace('$','')})` : "";
+        balanceUpdated.textContent = `Paper bankroll${initLabel}`;
+      }
+      document.getElementById("exposure").textContent = fmtMoney(data.exposure);
+      document.getElementById("open-positions").textContent = data.open_positions;
+
+      for (const [id, key] of [
+        ["total-pnl", "total_pnl"],
+        ["realized-pnl", "realized_pnl"],
+        ["unrealized-pnl", "unrealized_pnl"],
+      ]) {
+        const el = document.getElementById(id);
+        el.textContent = fmtMoney(data[key]);
+        el.className = "value " + pnlClass(data[key]);
+      }
+
+      const posRows = (data.positions || []).map(p => `
+        <tr>
+          <td>${fmtMarket(p.ticker, p.title)}</td>
+          <td>${p.side}</td>
+          <td>${p.count}</td>
+          <td>${fmtPrice(p.entry_price)}</td>
+          <td>${fmtPrice(p.current_price)}</td>
+          <td class="${pnlClass(p.unrealized_pnl)}">${fmtMoney(p.unrealized_pnl)}</td>
+        </tr>`).join("");
+      renderTable(document.getElementById("positions-body"), posRows, "No open positions", 6);
+
+      const tradeRows = (data.trades || []).map(t => `
+        <tr>
+          <td>${fmtTime(t.timestamp)}</td>
+          <td>${fmtMarket(t.ticker, t.title)}</td>
+          <td>${t.action}</td>
+          <td>${t.side}</td>
+          <td>${t.count}</td>
+          <td>${fmtPrice(t.price)}</td>
+          <td class="${pnlClass(t.pnl)}">${t.pnl ? fmtMoney(t.pnl) : "—"}</td>
+        </tr>`).join("");
+      renderTable(document.getElementById("trades-body"), tradeRows, "No trades yet", 7);
+
+      const signalRows = (data.signals || []).map(s => `
+        <tr>
+          <td>${fmtTime(s.timestamp)}</td>
+          <td>${s.signal_type}</td>
+          <td>${fmtMarket(s.ticker, s.title)}</td>
+          <td>${s.side}</td>
+          <td>${fmtPrice(s.price)}</td>
+          <td>${s.pattern_type || "—"}</td>
+          <td>${s.reason}</td>
+        </tr>`).join("");
+      renderTable(document.getElementById("signals-body"), signalRows, "No signals yet", 7);
+
+      const bot = data.bot || {};
+      const botLabel = bot.running ? " · Bot running" : " · Bot stopped";
+      document.getElementById("updated").textContent =
+        "Last updated: " + (data.updated_at ? fmtTime(data.updated_at) : "waiting for bot") + botLabel;
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  refreshDashboard();
+  setInterval(refreshDashboard, REFRESH_MS);
+</script>
+{% endblock %}
