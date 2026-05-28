@@ -49,6 +49,9 @@ class KalshiClient:
         self.base_url = ENV_URLS[env]["rest"]
         self.ws_url = ENV_URLS[env]["ws"]
         self.session = session or requests.Session()
+        # Avoid inheriting OS/IDE proxy settings that can break Kalshi API calls
+        # with tunnel/proxy errors on local desktop setups.
+        self.session.trust_env = False
         self._ws_sign_path = "/trade-api/ws/v2"
         self.min_request_interval = min_request_interval
         self.max_retries = max_retries

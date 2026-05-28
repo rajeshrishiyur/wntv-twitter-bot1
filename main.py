@@ -43,14 +43,16 @@ def resolve_mode(config: dict, cli_mode: str | None) -> str:
 
 
 def build_client(config: dict) -> KalshiClient:
-    api_key = os.getenv("KALSHI_API_KEY", "")
-    key_path = os.getenv("KALSHI_PRIVATE_KEY_PATH", "")
-    env = os.getenv("KALSHI_ENV") or config.get("kalshi", {}).get("env", "demo")
+    from src.kalshi import credentials as creds_mod
+
+    env, api_key, key_path = creds_mod.resolve_credentials()
+    if not env:
+        env = os.getenv("KALSHI_ENV") or config.get("kalshi", {}).get("env", "demo")
 
     if not api_key or not key_path:
         raise SystemExit(
-            "Missing KALSHI_API_KEY or KALSHI_PRIVATE_KEY_PATH. "
-            "Copy .env.example to .env and fill in your credentials."
+            f"Missing Kalshi credentials for env '{env}'. "
+            "Configure in dashboard Settings or set KALSHI_API_KEY / KALSHI_PRIVATE_KEY_PATH."
         )
 
     return KalshiClient(api_key_id=api_key, private_key_path=key_path, env=env)

@@ -243,3 +243,66 @@ def test_reject_entry_routes_to_correct_strategy(fake_engine):
     assert ("reject", market.ticker, "yes") in fake_engine.totals_strategy.calls
     # System 1 should NOT have been touched
     assert ("reject", market.ticker, "yes") not in fake_engine.strategy.calls
+
+
+def test_moneyline_dedups_competing_entry_signals(fake_engine):
+    market = _moneyline()
+    fake_engine.active_markets = [market]
+
+    class StubSys1:
+        def evaluate(self, **_kwargs):
+            return [
+                Signal(
+                    signal_type=SignalType.ENTER_LONG,
+                    ticker=market.ticker,
+                    side="yes",
+                    price=0.50,
+                    reason="s1",
+                    pattern_type="momentum",
+                    metadata={"edge_score": 0.2},
+                )
+            ]
+
+        def reject_entry(self, *_args):
+            pass
+
+        def _state_key(self, ticker, side):
+            return f"{ticker}:{side}"
+
+        _side_states = {}
+
+    class StubKinetic:
+        sports = ["nba"]
+
+        def evaluate(self, _market, _gs):
+            return [
+                Signal(
+                    signal_type=SignalType.ENTER_LONG,
+                    ticker=market.ticker,
+                    side="yes",
+                    price=0.50,
+                    reason="k",
+                    pattern_type="kinetic_momentum",
+                    metadata={"momentum_diff": 0.5},
+                )
+            ]
+
+        def reject_entry(self, *_args):
+            pass
+
+    class DummyGS:
+        status = "live"
+        home_score = 10
+        away_score = 8
+        seconds_elapsed = 300
+
+    class DummyNBALive:
+        def get_state_for(self, _evt):
+            return DummyGS()
+
+    fake_engine.strategy = StubSys1()
+    fake_engine.kinetic_strategy = StubKinetic()
+    fake_engine.nba_live = DummyNBALive()
+    fake_engine._process_market(market)
+    enters = [s for s in fake_engine.broker.signals if s.signal_type == SignalType.ENTER_LONG]
+    assert len(enters) == 1

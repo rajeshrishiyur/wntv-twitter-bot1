@@ -64,6 +64,7 @@ def connection_status(config: dict[str, Any]) -> dict[str, Any]:
     payload = creds_mod.status_payload()
     active_env = payload["active_env"] or config.get("kalshi", {}).get("env", "demo")
     active = payload["envs"].get(active_env, {})
+    cfg_env = config.get("kalshi", {}).get("env", "demo")
     live_enabled = os.getenv("LIVE_ENABLED", "false").lower() == "true"
 
     return {
@@ -74,6 +75,9 @@ def connection_status(config: dict[str, Any]) -> dict[str, Any]:
         "configured": bool(active.get("configured")),
         "live_enabled": live_enabled,
         "api_key_hint": active.get("api_key_hint", ""),
+        "credential_source": active.get("source"),
+        "config_env": cfg_env,
+        "env_mismatch": cfg_env != active_env,
         # New per-env breakdown for the UI
         "credentials": payload,
     }
@@ -113,6 +117,7 @@ class BotManager:
             if self.is_running:
                 return self.status()
 
+            self.reload_config()
             try:
                 client = build_client(self.config)
             except ValueError as exc:
@@ -151,6 +156,7 @@ class BotManager:
             return self.status()
 
     async def restart(self) -> dict[str, Any]:
+        self.reload_config()
         await self.stop()
         return await self.start()
 
@@ -193,7 +199,7 @@ class BotManager:
                 trade_id=str(_uu.uuid4())[:8],
                 ticker=match.ticker, side=match.side, action="sell",
                 count=match.count, price=exit_price, pnl=pnl,
-                timestamp=_t.time(), mode="paper",
+                timestamp=_t.time(), mode=self.mode,
                 signal_type="EXIT", reason=reason,
             )
             self.store.remove_position(pos_key)
@@ -204,6 +210,44 @@ class BotManager:
                 "pnl": pnl,
                 "reason": reason,
             }
+
+    async def flatten_all_positions(self, reason: str = "manual flatten all") -> dict[str, Any]:
+        """Close all currently-open positions (paper or live broker path)."""
+        async with self._lock:
+            if self._engine is not None:
+                broker = getattr(self._engine, "broker", None)
+                if broker is not None and hasattr(broker, "flatten_all_positions"):
+                    return broker.flatten_all_positions(reason=reason)
+            # Fallback: close all store positions (paper-like behavior)
+            closed = []
+            import time as _t
+            import uuid as _uu
+            for p in self.store.list_positions():
+                exit_price = p.current_price or p.entry_price
+                pnl = (exit_price - p.entry_price) * p.count
+                self.store.add_trade(
+                    trade_id=str(_uu.uuid4())[:8],
+                    ticker=p.ticker,
+                    side=p.side,
+                    action="sell",
+                    count=p.count,
+                    price=exit_price,
+                    pnl=pnl,
+                    timestamp=_t.time(),
+                    mode=self.mode,
+                    signal_type="EXIT",
+                    reason=reason,
+                )
+                self.store.remove_position(p.pos_key)
+                closed.append(
+                    {
+                        "ok": True,
+                        "ticker": p.ticker,
+                        "exit_price": exit_price,
+                        "pnl": pnl,
+                    }
+                )
+            return {"ok": True, "closed": closed, "count": len(closed)}
 
     async def _run_engine(self) -> None:
         assert self._engine is not None
@@ -288,23 +332,30 @@ class BotManager:
 
     def scan_markets(self) -> list[dict[str, Any]]:
         self.reload_config()
-        client = build_client(self.config)
-        from src.markets.scanner import MarketScanner
-
         market_cfg = self.config.get("markets", {})
-        scanner = MarketScanner(
-            client=client,
-            allowed_sports=market_cfg.get("sports", ["nba", "atp", "ipl"]),
-            min_volume_dollars=market_cfg.get("min_volume_dollars", 2_000_000),
-            status=market_cfg.get("status", "open"),
-            series_tickers=market_cfg.get("series_tickers"),
-            max_pages_per_series=market_cfg.get("max_pages_per_series", 3),
-            page_size=market_cfg.get("page_size", 50),
-            page_delay_seconds=float(market_cfg.get("page_delay_seconds", 0.6)),
-            live_only=bool(market_cfg.get("live_only", True)),
-            live_window_hours=float(market_cfg.get("live_window_hours", 8.0)),
-        )
-        markets = scanner.scan(limit=market_cfg.get("scan_limit", 200))
+        # Prefer already-tracked engine markets when available; this avoids
+        # expensive foreground rescans blocking the dashboard endpoint.
+        if self._engine is not None and getattr(self._engine, "markets", None):
+            markets = list(getattr(self._engine, "markets") or [])
+        else:
+            client = build_client(self.config)
+            from src.markets.scanner import MarketScanner
+
+            scanner = MarketScanner(
+                client=client,
+                allowed_sports=market_cfg.get("sports", ["nba", "ncaab", "wnba", "atp", "wta"]),
+                min_volume_dollars=market_cfg.get("min_volume_dollars", 2_000_000),
+                status=market_cfg.get("status", "open"),
+                series_tickers=market_cfg.get("series_tickers"),
+                max_pages_per_series=market_cfg.get("max_pages_per_series", 3),
+                page_size=market_cfg.get("page_size", 50),
+                page_delay_seconds=float(market_cfg.get("page_delay_seconds", 0.6)),
+                live_only=bool(market_cfg.get("live_only", True)),
+                live_window_hours=float(market_cfg.get("live_window_hours", 8.0)),
+                include_all_sports_scan=bool(market_cfg.get("include_all_sports_scan", True)),
+                max_global_scan_pages=int(market_cfg.get("max_global_scan_pages", 6)),
+            )
+            markets = scanner.scan(limit=market_cfg.get("scan_limit", 200))
         # Cache titles so positions/trades opened from these markets render
         # human-readably in the dashboard.
         for m in markets:
@@ -384,7 +435,7 @@ class BotManager:
                 market_cfg = self.config.get("markets", {})
                 scanner = MarketScanner(
                     client=client,
-                    allowed_sports=market_cfg.get("sports", ["nba", "atp", "ipl"]),
+                    allowed_sports=market_cfg.get("sports", ["nba", "ncaab", "wnba", "atp", "wta"]),
                     min_volume_dollars=market_cfg.get("min_volume_dollars", 1_000_000),
                     status=market_cfg.get("status", "open"),
                     series_tickers=market_cfg.get("bot_series")
@@ -495,17 +546,17 @@ class BotManager:
         nba_live: Optional[NBALiveClient] = None
         tennis_live: Optional[TennisLiveClient] = None
         kinetic_strategy: Optional[System4KineticEngine] = None
-        active_markets: list[QualifiedMarket] = []
+        all_markets: list[QualifiedMarket] = []
         if self._engine is not None:
             nba_live = getattr(self._engine, "nba_live", None)
             tennis_live = getattr(self._engine, "tennis_live", None)
             kinetic_strategy = getattr(self._engine, "kinetic_strategy", None)
-            active_markets = list(getattr(self._engine, "active_markets", []) or [])
+            all_markets = list(getattr(self._engine, "markets", []) or [])
 
         if kinetic_strategy is None:
             kinetic_strategy = System4KineticEngine.from_config(sys4_cfg)
 
-        if nba_live is None and "nba" in kinetic_strategy.sports:
+        if nba_live is None and any(s in kinetic_strategy.sports for s in ["nba", "ncaab", "wnba"]):
             sys2_cfg = self.config.get("strategy", {}).get("system2_totals", {}) or {}
             feed_cfg = sys2_cfg.get("feed") or {}
             nba_live = NBALiveClient(
@@ -517,36 +568,33 @@ class BotManager:
         if tennis_live is None and any(s in kinetic_strategy.sports for s in ["atp", "wta", "tennis"]):
             tennis_live = TennisLiveClient(ttl_seconds=5.0, request_timeout=5.0)
 
-        if not active_markets:
+        # We use all_markets (which bypasses the volume filter) so the dashboard
+        # always shows the kinetic math for live games, even if they are too small to trade.
+        if not all_markets:
             try:
+                # Do a fast, lightweight async scan of just the bot_series
                 client = build_client(self.config)
                 from src.markets.scanner import MarketScanner
                 market_cfg = self.config.get("markets", {})
                 scanner = MarketScanner(
                     client=client,
-                    allowed_sports=market_cfg.get("sports", ["nba", "atp", "wta", "ipl"]),
-                    min_volume_dollars=market_cfg.get("min_volume_dollars", 1_000_000),
+                    allowed_sports=market_cfg.get("sports", ["nba", "atp", "wta"]),
+                    min_volume_dollars=0.0, # Bypass volume filter for display
                     status=market_cfg.get("status", "open"),
                     series_tickers=market_cfg.get("bot_series") or market_cfg.get("series_tickers"),
-                    max_pages_per_series=market_cfg.get("max_pages_per_series", 3),
+                    max_pages_per_series=1, # Just 1 page for speed
                     page_size=market_cfg.get("page_size", 50),
-                    page_delay_seconds=float(market_cfg.get("page_delay_seconds", 0.6)),
+                    page_delay_seconds=0.1,
                     live_only=bool(market_cfg.get("live_only", True)),
                     live_window_hours=float(market_cfg.get("live_window_hours", 8.0)),
                 )
-                
-                # Temporarily bypass the $1M filter just for the Kinetic dashboard
-                # so users can see the math working on smaller tennis matches
-                saved_min = scanner.min_volume_dollars
-                scanner.min_volume_dollars = 0.0
-                active_markets = list(scanner.scan(limit=market_cfg.get("bot_scan_limit", 50)))
-                scanner.min_volume_dollars = saved_min
+                all_markets = list(scanner.scan(limit=market_cfg.get("bot_scan_limit", 50)))
             except Exception as exc:
                 logger.warning("kinetic_snapshot scan failed: %s", exc)
-                active_markets = []
+                all_markets = []
 
         events: dict[str, list[QualifiedMarket]] = {}
-        for m in active_markets:
+        for m in all_markets:
             if m.market_type == "moneyline" and m.sport in kinetic_strategy.sports:
                 events.setdefault(m.event_ticker or m.ticker, []).append(m)
 
@@ -556,7 +604,7 @@ class BotManager:
             sport = markets_in_event[0].sport
             
             gs = None
-            if sport == "nba" and nba_live:
+            if sport in ["nba", "ncaab", "wnba"] and nba_live:
                 gs = nba_live.get_state_for(event_ticker)
             elif sport in ["atp", "wta", "tennis"] and tennis_live:
                 gs = tennis_live.get_state_for(event_ticker)

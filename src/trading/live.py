@@ -6,6 +6,7 @@ import logging
 import os
 import time
 import uuid as _uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -62,6 +63,7 @@ class LiveBroker:
     _halt_reason: str = ""
     session_start_hour_utc: int = 0
     session_end_hour_utc: int = 24
+    _pending_entry_keys: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         if self.store and not self._event_buy_counts:
@@ -161,7 +163,14 @@ class LiveBroker:
             quote_age = 0.0
             if last_updated:
                 try:
-                    quote_age = max(0.0, now - float(last_updated))
+                    if isinstance(last_updated, (int, float)):
+                        quote_age = max(0.0, now - float(last_updated))
+                    else:
+                        ts = str(last_updated).strip()
+                        if ts.endswith("Z"):
+                            ts = ts[:-1] + "+00:00"
+                        dt = datetime.fromisoformat(ts).astimezone(timezone.utc)
+                        quote_age = max(0.0, now - dt.timestamp())
                 except Exception:
                     quote_age = 0.0
             self._api_failures = 0
@@ -243,6 +252,85 @@ class LiveBroker:
             return False
         return True
 
+    def _has_live_position(self, ticker: str, side: str) -> bool:
+        """Check if an actual live position exists for ticker/side."""
+        try:
+            positions = self.client.get_positions(ticker=ticker).get("market_positions", [])
+            for pos in positions:
+                if pos.get("ticker") != ticker:
+                    continue
+                cnt = int(float(pos.get(f"{side}_count_fp") or 0))
+                if cnt > 0:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _sync_live_positions_to_store(self, *, mode: Optional[str] = None) -> None:
+        """Mirror current Kalshi live positions into store for dashboard safety."""
+        if not self.store:
+            return
+        mode = mode or self._trade_mode
+        try:
+            payload = self.client.get_positions()
+            market_positions = payload.get("market_positions", [])
+            for pos in market_positions:
+                ticker = str(pos.get("ticker") or "")
+                if not ticker:
+                    continue
+                yes_cnt = int(float(pos.get("yes_count_fp") or 0))
+                no_cnt = int(float(pos.get("no_count_fp") or 0))
+                current_yes = float(pos.get("yes_price") or pos.get("last_price") or 0)
+                if yes_cnt > 0:
+                    key = f"{ticker}:yes"
+                    entry = (
+                        self._open_entries.get(key, {}).get("entry_price")
+                        or float(pos.get("yes_price") or pos.get("last_price") or 0)
+                    )
+                    unreal = (current_yes - entry) * yes_cnt
+                    self.store.upsert_position(
+                        pos_key=key,
+                        ticker=ticker,
+                        side="yes",
+                        count=yes_cnt,
+                        entry_price=entry,
+                        current_price=current_yes,
+                        unrealized_pnl=unreal,
+                        opened_at=float(self._open_entries.get(key, {}).get("opened_at", time.time())),
+                        pattern_type=self._open_entries.get(key, {}).get("pattern_type", ""),
+                        sport=self._open_entries.get(key, {}).get("sport", infer_sport_from_ticker(ticker)),
+                        entry_signal_id=self._open_entries.get(key, {}).get("signal_id", ""),
+                        realized_partial_pnl=float(
+                            self._open_entries.get(key, {}).get("realized_partial_pnl", 0.0)
+                        ),
+                    )
+                if no_cnt > 0:
+                    key = f"{ticker}:no"
+                    current_no = max(0.0, 1.0 - current_yes) if current_yes > 0 else float(pos.get("no_price") or 0)
+                    entry = (
+                        self._open_entries.get(key, {}).get("entry_price")
+                        or float(pos.get("no_price") or current_no or 0)
+                    )
+                    unreal = (current_no - entry) * no_cnt
+                    self.store.upsert_position(
+                        pos_key=key,
+                        ticker=ticker,
+                        side="no",
+                        count=no_cnt,
+                        entry_price=entry,
+                        current_price=current_no,
+                        unrealized_pnl=unreal,
+                        opened_at=float(self._open_entries.get(key, {}).get("opened_at", time.time())),
+                        pattern_type=self._open_entries.get(key, {}).get("pattern_type", ""),
+                        sport=self._open_entries.get(key, {}).get("sport", infer_sport_from_ticker(ticker)),
+                        entry_signal_id=self._open_entries.get(key, {}).get("signal_id", ""),
+                        realized_partial_pnl=float(
+                            self._open_entries.get(key, {}).get("realized_partial_pnl", 0.0)
+                        ),
+                    )
+        except Exception as exc:
+            logger.debug("Live position sync failed: %s", exc)
+
     def handle_signal(self, signal: Signal) -> Optional[dict]:
         # WATCH / EXIT / SCALE_OUT: persist immediately and dispatch.
         # ENTER_LONG: defer persistence until ALL gates pass — otherwise blocked
@@ -250,8 +338,6 @@ class LiveBroker:
         # the strategy stays IN_POSITION based on a signal that never executed.
         if signal.signal_type == SignalType.WATCH:
             self._record_signal(signal)
-            return None
-        if not self._check_safety():
             return None
 
         if signal.signal_type == SignalType.EXIT:
@@ -263,9 +349,15 @@ class LiveBroker:
             fraction = float(signal.metadata.get("fraction", 0.70)) if signal.metadata else 0.70
             return self._scale_out_position(signal, fraction)
 
+        if not self._check_safety():
+            return None
+
         side = signal.side
+        pos_key = f"{signal.ticker}:{side}"
 
         def _block_entry(reason: str) -> None:
+            if self.store:
+                self.store.set_state("live_last_decision", f"BLOCK:{signal.ticker}:{reason}")
             if self.store:
                 self.store.add_signal(
                     signal_id=str(_uuid.uuid4())[:8],
@@ -281,6 +373,12 @@ class LiveBroker:
             self.last_entry_rejected = (signal.ticker, side)
 
         self.last_entry_rejected = None
+        if pos_key in self._pending_entry_keys:
+            _block_entry("pending entry already in-flight")
+            return None
+        if pos_key in self._open_entries or self._has_live_position(signal.ticker, side):
+            _block_entry("already in live position")
+            return None
 
         # Cooldown gate — block re-entry on a ticker that recently exited at a loss
         cooldown_until = self._cooldown_until.get(signal.ticker, 0.0)
@@ -326,18 +424,7 @@ class LiveBroker:
                 _block_entry(f"learning gate: {learn.reason}")
                 return None
             learning_mult = learn.size_multiplier
-            if learn.prob_profitable >= 0.75 and learn.kelly_fraction >= 0.05:
-                confidence_tier = "A+"
-            elif learn.prob_profitable >= 0.65 and learn.kelly_fraction >= 0.02:
-                confidence_tier = "A"
-            else:
-                confidence_tier = "B"
-            if confidence_tier == "B":
-                release_game_entry_slot(self._event_buy_counts, event_key)
-                _block_entry(
-                    f"learning gate: confidence tier {confidence_tier} (P={learn.prob_profitable:.0%}, kelly={learn.kelly_fraction:.1%})"
-                )
-                return None
+            confidence_tier = learn.confidence_tier or "B"
 
         open_positions: list[dict] = []
         if self.risk:
@@ -424,6 +511,7 @@ class LiveBroker:
         signal_id = self._record_signal(signal)
 
         try:
+            self._pending_entry_keys.add(pos_key)
             resp = self._create_order(**kwargs)
             order = resp.get("order", resp)
             self.orders_placed.append(order)
@@ -446,10 +534,14 @@ class LiveBroker:
                         event_key, self._trade_mode
                     )
             logger.info("%s ORDER: %s", "DRY-RUN" if self.dry_run else "LIVE", order)
-            pos_key = f"{signal.ticker}:{side}"
+            if self.store:
+                self.store.set_state(
+                    "live_last_decision",
+                    f"ALLOW:{signal.ticker}:{side}:count={count}:tier={confidence_tier}",
+                )
             self._open_entries[pos_key] = {
                 "signal_id": signal_id or "",
-                "entry_price": signal.price,
+                "entry_price": fill_estimate,
                 "pattern_type": signal.pattern_type or "",
                 "sport": infer_sport_from_ticker(signal.ticker),
                 "opened_at": time.time(),
@@ -459,11 +551,14 @@ class LiveBroker:
                 "realized_partial_pnl": 0.0,
                 "confidence_tier": confidence_tier,
             }
+            self._sync_live_positions_to_store()
             return order
         except Exception as exc:
             logger.error("Order failed: %s", exc)
             release_game_entry_slot(self._event_buy_counts, event_key)
             return None
+        finally:
+            self._pending_entry_keys.discard(pos_key)
 
     def _scale_out_position(self, signal: Signal, fraction: float) -> Optional[dict]:
         """Sell `fraction` of the current position; keep the rest as a runner.
@@ -527,6 +622,10 @@ class LiveBroker:
                             signal_type=signal.signal_type.value,
                             reason=signal.reason,
                         )
+                    self.daily_pnl += partial_pnl
+                    if self.risk:
+                        self.risk.record_pnl(partial_pnl)
+                    self._sync_live_positions_to_store()
                     return order
         except Exception as exc:
             logger.error("Scale-out failed: %s", exc)
@@ -591,10 +690,82 @@ class LiveBroker:
                             exit_timestamp=time.time(),
                             exit_reason=signal.reason,
                         )
+                        self.store.add_trade(
+                            trade_id=str(order.get("order_id", _uuid.uuid4())[:8]),
+                            ticker=signal.ticker,
+                            side=signal.side,
+                            action="sell",
+                            count=min(count, self.max_position_size),
+                            price=exit_price,
+                            pnl=total_trade_pnl,
+                            timestamp=time.time(),
+                            mode=self._trade_mode,
+                            signal_type=signal.signal_type.value,
+                            reason=signal.reason,
+                        )
+                        self.daily_pnl += total_trade_pnl
+                        if self.risk:
+                            self.risk.record_pnl(total_trade_pnl)
+                    if self.store:
+                        self.store.remove_position(pos_key)
+                    self._sync_live_positions_to_store()
                     return order
         except Exception as exc:
             logger.error("Exit failed: %s", exc)
         return None
+
+    def close_position_manually(self, ticker: str, side: str, reason: str = "manual close") -> Optional[dict]:
+        """Manual live close routed through normal exit path."""
+        price = 0.0
+        try:
+            m = self.client.get_market(ticker).get("market", {})
+            yes_bid = float(m.get("yes_bid_dollars") or 0)
+            yes_ask = float(m.get("yes_ask_dollars") or 0)
+            if side == "yes":
+                price = yes_bid or max(0.01, m.get("last_price", 0.5))
+            else:
+                no_bid = max(0.0, 1.0 - yes_ask) if yes_ask else 0.0
+                price = no_bid or max(0.01, 1.0 - float(m.get("last_price", 0.5)))
+        except Exception:
+            price = 0.5
+        sig = Signal(
+            signal_type=SignalType.EXIT,
+            ticker=ticker,
+            side=side,
+            price=float(price),
+            reason=reason,
+            pattern_type="manual",
+        )
+        return self._exit_position(sig)
+
+    def flatten_all_positions(self, reason: str = "manual flatten all") -> dict:
+        """Close every open live position and return summary."""
+        closed: list[dict] = []
+        errors: list[str] = []
+        try:
+            payload = self.client.get_positions()
+            for pos in payload.get("market_positions", []):
+                ticker = str(pos.get("ticker") or "")
+                if not ticker:
+                    continue
+                for side in ("yes", "no"):
+                    cnt = int(float(pos.get(f"{side}_count_fp") or 0))
+                    if cnt <= 0:
+                        continue
+                    order = self.close_position_manually(ticker, side, reason=reason)
+                    if order:
+                        closed.append(
+                            {
+                                "ticker": ticker,
+                                "side": side,
+                                "order_id": order.get("order_id"),
+                            }
+                        )
+                    else:
+                        errors.append(f"failed:{ticker}:{side}")
+        except Exception as exc:
+            errors.append(str(exc))
+        return {"ok": not errors, "closed": closed, "count": len(closed), "errors": errors}
 
     def get_status(self) -> dict:
         status: dict = {
@@ -602,6 +773,7 @@ class LiveBroker:
             "live_enabled": self.live_enabled,
             "orders_placed": len(self.orders_placed),
             "daily_pnl": self.daily_pnl,
+            "realized_pnl": self.daily_pnl,
             "safety_halted": self._halted_until > time.time(),
             "safety_reason": self._halt_reason,
             "safety_resume_at": self._halted_until or None,
@@ -620,6 +792,7 @@ class LiveBroker:
                 live_balance = None
             positions = self.client.get_positions()
             status["positions"] = positions.get("market_positions", [])
+            self._sync_live_positions_to_store()
             if self.store:
                 self.store.sync_bot_status(
                     mode=self._trade_mode,

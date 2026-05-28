@@ -12,7 +12,7 @@
     <aside class="sidebar">
       <div class="sidebar-brand">
         <h1>Kalshi Sports Bot</h1>
-        <p>NBA + ATP + IPL · System 1</p>
+        <p>Basketball + Tennis · System 1</p>
       </div>
       <nav>
         <a href="/" class="nav-link{% if active_page == 'dashboard' %} active{% endif %}">Dashboard</a>
@@ -37,11 +37,16 @@
       <div class="alert alert-warning text-center fw-bold mb-4" style="border-radius: 0; margin-top: -1.5rem; margin-left: -1.5rem; margin-right: -1.5rem; padding: 10px; background-color: #ffc107; color: #000;">
         <i class="bi bi-shield-check"></i> PAPER TRADING MODE — NO REAL MONEY AT RISK
       </div>
+      {% elif mode == 'live_dry' %}
+      <div class="alert alert-info text-center fw-bold mb-4" style="border-radius: 0; margin-top: -1.5rem; margin-left: -1.5rem; margin-right: -1.5rem; padding: 10px;">
+        <i class="bi bi-sliders"></i> LIVE DRY MODE — REAL PROD DATA, NO REAL ORDERS
+      </div>
       {% elif mode == 'live' %}
       <div class="alert alert-danger text-center fw-bold mb-4" style="border-radius: 0; margin-top: -1.5rem; margin-left: -1.5rem; margin-right: -1.5rem; padding: 10px; background-color: #dc3545; color: #fff;">
         <i class="bi bi-exclamation-triangle-fill"></i> LIVE TRADING MODE — REAL MONEY AT RISK
       </div>
       {% endif %}
+      <div id="global-live-chip" class="alert alert-info" style="display:none;"></div>
       
       <div id="toast" class="alert alert-info" style="display:none;"></div>
       {% block content %}{% endblock %}
@@ -64,6 +69,29 @@
   </div>
 
   <script src="/static/js/app.js"></script>
+  <script>
+    (async function refreshGlobalSafetyChip() {
+      try {
+        const data = await apiGet("/api/status");
+        const chip = document.getElementById("global-live-chip");
+        const mode = (data.mode || "").toLowerCase();
+        if (!(mode === "live" || mode === "live_dry")) {
+          chip.style.display = "none";
+          return;
+        }
+        chip.style.display = "block";
+        if (data.live_safety_halted) {
+          chip.className = "alert alert-danger";
+          chip.textContent = "Live safety halted: " + (data.live_safety_reason || "guard active");
+        } else {
+          chip.className = "alert alert-success";
+          chip.textContent = "Live safety active · reserve $" + (data.min_cash_reserve_usd || 0).toFixed(2);
+        }
+      } catch (e) {
+        // no-op
+      }
+    })();
+  </script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

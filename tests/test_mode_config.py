@@ -29,7 +29,6 @@ def test_live_mode_ignores_paper_overlay():
         "risk": {"max_open_positions": 3},
     }
     eff = effective_config(cfg, "live")
-    assert eff is cfg
     assert eff["risk"]["max_open_positions"] == 3
 
 
@@ -51,3 +50,22 @@ def test_live_auto_overlay_applies_for_live_modes():
     assert eff["risk"]["max_open_positions"] == 1
     assert eff["risk"]["daily_profit_target_usd"] == 200.0
     assert eff["automation"]["max_api_failures_before_halt"] == 3
+
+
+def test_policy_overlay_applies_before_mode_overlay():
+    cfg = {
+        "policy": {
+            "active_version": "v2",
+            "versions": {
+                "v2": {
+                    "risk": {"max_open_positions": 1},
+                    "learning": {"min_confidence_tier": "A"},
+                }
+            },
+        },
+        "risk": {"max_open_positions": 3},
+        "learning": {"min_confidence_tier": "B"},
+    }
+    eff = effective_config(cfg, "paper")
+    assert eff["risk"]["max_open_positions"] == 1
+    assert eff["learning"]["min_confidence_tier"] == "A"

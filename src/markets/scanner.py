@@ -1,4 +1,4 @@
-"""Market scanner — NBA, ATP tennis, and IPL cricket, with volume threshold."""
+"""Market scanner for basketball + tennis (+ optional broad fallback)."""
 
 from __future__ import annotations
 
@@ -22,14 +22,20 @@ NBA_TOTALS_STRIKE = re.compile(r"-(\d{2,3})$")
 ATP_SERIES = re.compile(
     r"^KX("
     r"ATPMATCH|ATPGAME|ATPTOUR|ATPSINGLES|ATP\d|ATP$|"
-    r"WTAMATCH|WTAGAME|WTATOUR|WTASINGLES|WTA\d|WTA$|"
     r"TENNISGRANDSLAM|"
     r"FRENCH(OPEN)?|FROPEN|FOPEN|ROLAND(GARROS)?|"
     r"WIMB(LEDON)?|"
     r"USO(PEN)?|"
     r"AUSO(PEN)?|AUSTRALIANOPEN|"
     r"GRANDSLAM|"
-    r"DDFMENSINGLES|DDFWOMENSINGLES"
+    r"DDFMENSINGLES"
+    r")",
+    re.I,
+)
+WTA_SERIES = re.compile(
+    r"^KX("
+    r"WTAMATCH|WTAGAME|WTATOUR|WTASINGLES|WTA\d|WTA$|"
+    r"DDFWOMENSINGLES"
     r")",
     re.I,
 )
@@ -64,7 +70,9 @@ EXCLUDE_IPL = re.compile(
 
 NBA_KEYWORDS = re.compile(r"\bnba\b", re.I)
 ATP_KEYWORDS = re.compile(
-    r"\b(atp|wta|atp\s+tour|wta\s+tour|atp\s+match|wta\s+match|"
+    r"\b(atp|wta|itf|challenger|m15|m25|m50|w15|w25|w50|"
+    r"atp\s+tour|wta\s+tour|atp\s+match|wta\s+match|"
+    r"tennis|"
     r"french\s+open|roland\s+garros|"
     r"wimbledon|us\s+open|australian\s+open|"
     r"grand\s+slam|"
@@ -74,7 +82,7 @@ ATP_KEYWORDS = re.compile(
 
 IPL_KEYWORDS = re.compile(r"\b(ipl|indian\s+premier\s+league)\b", re.I)
 
-ALLOWED_SPORTS = ("nba", "atp", "wta", "ipl")
+ALLOWED_SPORTS = ("nba", "ncaab", "wnba", "atp", "wta")
 
 # Hard-exclude Kalshi multi-leg / parlay / cross-category combo markets.
 # These series let you bundle multiple "yes <player>" legs into one ticket,
@@ -357,15 +365,21 @@ def classify_sport(
 
     candidates: list[tuple[str, str]] = []
 
-    if "nba" in allowed:
+    if "nba" in allowed or "ncaab" in allowed or "wnba" in allowed:
         if NBA_SERIES.match(series) or NBA_SERIES.search(ticker.upper()):
             candidates.append(("nba", "series/ticker match"))
+        elif "KXNCAAB" in ticker.upper() or "KXNCAAB" in series:
+            candidates.append(("ncaab", "series/ticker match"))
+        elif "KXWNBA" in ticker.upper() or "KXWNBA" in series:
+            candidates.append(("wnba", "series/ticker match"))
         elif NBA_KEYWORDS.search(text):
             candidates.append(("nba", "keyword match"))
 
     if "atp" in allowed or "wta" in allowed:
-        if ATP_SERIES.match(series) or ATP_SERIES.search(ticker.upper()):
-            candidates.append(("atp", "series/ticker match")) # Grouping WTA under ATP for simplicity or use 'atp/wta'
+        if WTA_SERIES.match(series) or WTA_SERIES.search(ticker.upper()):
+            candidates.append(("wta", "series/ticker match"))
+        elif ATP_SERIES.match(series) or ATP_SERIES.search(ticker.upper()):
+            candidates.append(("atp", "series/ticker match"))
         elif ATP_KEYWORDS.search(text):
             candidates.append(("atp", "keyword match"))
 
@@ -412,11 +426,28 @@ def classify_sport(
     return None, "excluded: challenger/doubles"
 
 
+def resolve_event_ticker(market_ticker: str, stored_event: str = "") -> str:
+    """Resolve Kalshi event_ticker for a market ticker (one match / game).
+
+    Moneyline tickers end with a team or player suffix, e.g.
+    ``KXATPMATCH-26MAY25AUGALT-ALT`` -> event ``KXATPMATCH-26MAY25AUGALT``.
+    Prefer the value cached from the API when available.
+    """
+    if stored_event:
+        return stored_event
+    parts = market_ticker.rsplit("-", 1)
+    if len(parts) == 2 and parts[1].isalpha() and len(parts[1]) <= 6:
+        return parts[0]
+    return market_ticker
+
+
 def infer_sport_from_ticker(ticker: str) -> str:
     """Infer sport label from Kalshi ticker/series prefix."""
     upper = ticker.upper()
     if NBA_SERIES.search(upper):
         return "nba"
+    if WTA_SERIES.search(upper):
+        return "wta"
     if ATP_SERIES.search(upper):
         return "atp"
     if IPL_SERIES.search(upper):
@@ -465,6 +496,8 @@ class MarketScanner:
         page_delay_seconds: float = 0.6,
         live_only: bool = False,
         live_window_hours: float = 8.0,
+        include_all_sports_scan: bool = False,
+        max_global_scan_pages: int = 6,
     ):
         self.client = client
         self.allowed_sports = [s.lower() for s in allowed_sports]
@@ -476,6 +509,8 @@ class MarketScanner:
         self.page_delay_seconds = page_delay_seconds
         self.live_only = live_only
         self.live_window_hours = float(live_window_hours)
+        self.include_all_sports_scan = bool(include_all_sports_scan)
+        self.max_global_scan_pages = int(max_global_scan_pages)
         self._filter_stats: dict[str, int] = {
             "sport": 0, "volume": 0, "status": 0, "live": 0,
         }
@@ -503,6 +538,14 @@ class MarketScanner:
                             continue
                         seen.add(qm.ticker)
                         initial.append(qm)
+            # Optional broad fallback: scan all open markets then classify by text/ticker.
+            # This catches tennis/basketball series not explicitly listed in config.
+            if self.include_all_sports_scan or not initial:
+                for qm in self._scan_global(remaining=2000):
+                    if qm.ticker in seen:
+                        continue
+                    seen.add(qm.ticker)
+                    initial.append(qm)
         finally:
             self.min_volume_dollars = saved_min
 
@@ -533,6 +576,38 @@ class MarketScanner:
             self._filter_stats["volume"],
         )
         return qualified[:limit]
+
+    def _scan_global(self, remaining: int) -> list[QualifiedMarket]:
+        results: list[QualifiedMarket] = []
+        cursor: Optional[str] = None
+        for _ in range(max(1, self.max_global_scan_pages)):
+            if remaining <= 0:
+                break
+            try:
+                resp = self.client.get_markets(
+                    status=self.status,
+                    limit=min(self.page_size, remaining, 200),
+                    cursor=cursor,
+                )
+            except Exception as exc:
+                logger.warning("Global scan failed: %s", exc)
+                break
+            markets = resp.get("markets", [])
+            if not markets:
+                break
+            for market in markets:
+                qm = self._qualify_market(market, sport_hint=None)
+                if qm:
+                    results.append(qm)
+                    remaining -= 1
+                    if remaining <= 0:
+                        break
+            cursor = resp.get("cursor")
+            if not cursor:
+                break
+            if self.page_delay_seconds > 0:
+                time.sleep(self.page_delay_seconds)
+        return results
 
     def _scan_series(self, series_ticker: str, sport: str, remaining: int) -> list[QualifiedMarket]:
         results: list[QualifiedMarket] = []

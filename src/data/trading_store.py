@@ -667,6 +667,7 @@ class TradingStore:
             "live_order_failures": int(
                 extra.get("order_failures", self.get_state("live_order_failures", "0") or 0)
             ),
+            "live_last_decision": self.get_state("live_last_decision", "") or "",
             "updated_at": float(updated_at) if updated_at else None,
             "positions": [
                 {

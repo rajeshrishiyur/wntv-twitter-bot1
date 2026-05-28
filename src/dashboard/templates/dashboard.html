@@ -20,6 +20,24 @@
 
 <div class="grid">
   <div class="card">
+    <label>Mode &amp; Safety</label>
+    <div class="value" id="ops-mode-safety">—</div>
+    <div class="card-sub" id="ops-mode-detail">—</div>
+  </div>
+  <div class="card">
+    <label>Balance &amp; Exposure</label>
+    <div class="value" id="ops-balance-exposure">—</div>
+    <div class="card-sub" id="ops-balance-detail">—</div>
+  </div>
+  <div class="card">
+    <label>P&amp;L &amp; Limits</label>
+    <div class="value" id="ops-pnl-limits">—</div>
+    <div class="card-sub" id="ops-pnl-detail">—</div>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
     <label>Account Balance</label>
     <div class="value" id="kalshi-balance">—</div>
     <div class="card-sub" id="balance-updated">Auto-updating from Kalshi…</div>
@@ -55,6 +73,20 @@
     <div class="card-sub" id="live-safety-detail">—</div>
   </div>
 </div>
+
+<section>
+  <h3>Supervisor Recommendations</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Severity</th><th>Title</th><th>Rationale</th><th>Suggested Action</th>
+      </tr>
+    </thead>
+    <tbody id="supervisor-body">
+      <tr><td colspan="4" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+</section>
 
 <section>
   <h3>Open Positions</h3>
@@ -194,6 +226,35 @@
         safetyEl.className = "value";
         safetyDetail.textContent = "Live safety guards apply only in live/live_dry mode";
       }
+
+      const modeSafety = document.getElementById("ops-mode-safety");
+      const modeDetail = document.getElementById("ops-mode-detail");
+      modeSafety.textContent = `${(data.mode || "unknown").toUpperCase()} · ${data.live_safety_halted ? "HALTED" : "ACTIVE"}`;
+      modeSafety.className = "value " + (data.live_safety_halted ? "negative" : "positive");
+      const envWarn = data.env_mismatch ? " · env mismatch" : "";
+      const policy = data.policy_version ? `policy ${data.policy_version}` : "policy n/a";
+      modeDetail.textContent = data.live_safety_reason || `credentials: ${data.credential_source || "unknown"}${envWarn} · ${policy}`;
+
+      document.getElementById("ops-balance-exposure").textContent =
+        `${fmtMoney(data.kalshi_balance ?? data.bankroll)} · ${fmtMoney(data.exposure || 0)}`;
+      document.getElementById("ops-balance-detail").textContent =
+        `open positions ${data.open_positions || 0} · reserve floor ${fmtMoney(data.min_cash_reserve_usd || 0)}`;
+
+      document.getElementById("ops-pnl-limits").textContent =
+        `${fmtMoney(data.daily_pnl || 0)} / ${fmtMoney(data.daily_profit_target_usd || 0)}`;
+      document.getElementById("ops-pnl-detail").textContent =
+        `daily loss ${fmtMoney(data.max_daily_loss_usd || 0)} · weekly DD ${fmtMoney(data.weekly_max_drawdown_usd || 0)}`;
+
+      const supervisor = data.supervisor || {};
+      const recs = supervisor.recommendations || [];
+      const supRows = recs.map(r => `
+        <tr>
+          <td>${r.severity || "info"}</td>
+          <td>${r.title || "Recommendation"}</td>
+          <td>${r.rationale || "—"}</td>
+          <td>${r.action || "—"}</td>
+        </tr>`).join("");
+      renderTable(document.getElementById("supervisor-body"), supRows, "No recommendations yet", 4);
 
       const posRows = (data.positions || []).map(p => `
         <tr>

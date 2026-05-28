@@ -48,11 +48,17 @@
     <div class="value" id="bot-safety">—</div>
     <div class="card-sub" id="bot-safety-detail">—</div>
   </div>
+  <div class="card">
+    <label>Supervisor</label>
+    <div class="value" id="supervisor-status">—</div>
+    <div class="card-sub" id="supervisor-detail">—</div>
+  </div>
 </div>
 
 <div style="display:flex;gap:12px;margin-bottom:24px;flex-wrap:wrap;">
   <button class="btn btn-success" id="btn-start">Start Bot</button>
   <button class="btn btn-danger" id="btn-stop" disabled>Stop Bot</button>
+  <button class="btn btn-danger" id="btn-flatten">Flatten All Positions</button>
 </div>
 
 <div class="card" id="error-card" style="display:none;">
@@ -93,6 +99,13 @@
         halted
           ? (status.live_safety_reason || "Safety halt")
           : `API fails ${status.live_api_failures ?? 0} · Order fails ${status.live_order_failures ?? 0}`;
+      const sup = status.supervisor || {};
+      const recs = sup.recommendations || [];
+      const supEl = document.getElementById("supervisor-status");
+      const supDetail = document.getElementById("supervisor-detail");
+      supEl.textContent = `${recs.length} recs`;
+      supEl.className = "value " + (recs.some(r => r.severity === "critical" || r.severity === "high") ? "negative" : "positive");
+      supDetail.textContent = recs.length ? (recs[0].title || "Recommendation available") : "No active recommendations";
       syncModeToggle(bot.mode);
 
       document.getElementById("btn-start").disabled = running;
@@ -124,6 +137,17 @@
     try {
       await apiPost("/api/bot/stop");
       showToast("bot-alert", "Bot stopped", "success");
+      refreshBotStatus();
+    } catch (err) {
+      showToast("bot-alert", err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-flatten").addEventListener("click", async () => {
+    if (!confirm("Flatten all open positions now?")) return;
+    try {
+      const res = await apiPost("/api/positions/flatten");
+      showToast("bot-alert", `Flattened ${res.count || 0} positions`, "success");
       refreshBotStatus();
     } catch (err) {
       showToast("bot-alert", err.message, "error");

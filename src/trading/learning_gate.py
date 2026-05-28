@@ -24,6 +24,7 @@ class LearningDecision:
     posterior_pi: float = 0.0
     prob_profitable: float = 0.0
     kelly_fraction: float = 0.0
+    confidence_tier: str = "B"
 
 
 @dataclass
@@ -57,6 +58,7 @@ class LearningGate:
     min_kelly: float = 0.01
     fractional_kelly: float = 0.25
     reference_risk_fraction: float = 0.08
+    min_confidence_tier: str = "B"
 
     @classmethod
     def from_config(
@@ -84,6 +86,7 @@ class LearningGate:
             min_kelly=float(cfg.get("min_kelly", 0.01)),
             fractional_kelly=float(cfg.get("fractional_kelly", 0.25)),
             reference_risk_fraction=float(cfg.get("reference_risk_fraction", 0.08)),
+            min_confidence_tier=str(cfg.get("min_confidence_tier", "B")).upper(),
         )
 
     def evaluate(
@@ -122,6 +125,30 @@ class LearningGate:
                 probe_multiplier=self.probe_multiplier,
             )
             win_rate = edge.wins / n if n else 0.0
+            tier = "B"
+            if edge.prob_profitable >= 0.75 and edge.kelly_fraction >= 0.05:
+                tier = "A+"
+            elif edge.prob_profitable >= 0.65 and edge.kelly_fraction >= 0.02:
+                tier = "A"
+            rank = {"B": 0, "A": 1, "A+": 2}
+            min_tier = self.min_confidence_tier if self.min_confidence_tier in rank else "B"
+            if edge.allowed and rank.get(tier, 0) < rank[min_tier]:
+                edge = edge.__class__(
+                    samples=edge.samples,
+                    wins=edge.wins,
+                    losses=edge.losses,
+                    avg_pnl=edge.avg_pnl,
+                    total_pnl=edge.total_pnl,
+                    posterior_pi=edge.posterior_pi,
+                    prob_profitable=edge.prob_profitable,
+                    kelly_fraction=edge.kelly_fraction,
+                    size_multiplier=0.0,
+                    allowed=False,
+                    reason=(
+                        f"BAYES SKIP: confidence tier {tier} below minimum {min_tier} "
+                        f"(P={edge.prob_profitable:.0%}, Kelly={edge.kelly_fraction:.1%})"
+                    ),
+                )
             return LearningDecision(
                 allowed=edge.allowed,
                 size_multiplier=edge.size_multiplier if edge.allowed else 0.0,
@@ -133,6 +160,7 @@ class LearningGate:
                 posterior_pi=edge.posterior_pi,
                 prob_profitable=edge.prob_profitable,
                 kelly_fraction=edge.kelly_fraction,
+                confidence_tier=tier,
             )
 
         if n < self.min_samples:

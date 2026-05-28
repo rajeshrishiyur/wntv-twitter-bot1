@@ -22,7 +22,7 @@ from src.strategy.system1 import System1Engine
 from src.strategy.system2_totals import System2TotalsEngine
 from src.strategy.system4_kinetic import System4KineticEngine
 from src.strategy.skip_filters import SkipFilterConfig
-from src.strategy.signals import Signal
+from src.strategy.signals import Signal, SignalType
 from src.trading.alerts import AlertBroker
 from src.trading.learning_gate import LearningGate
 from src.trading.live import LiveBroker
@@ -62,6 +62,8 @@ class TradingEngine:
             page_delay_seconds=float(market_cfg.get("page_delay_seconds", 0.6)),
             live_only=bool(market_cfg.get("live_only", True)),
             live_window_hours=float(market_cfg.get("live_window_hours", 8.0)),
+            include_all_sports_scan=bool(market_cfg.get("include_all_sports_scan", True)),
+            max_global_scan_pages=int(market_cfg.get("max_global_scan_pages", 6)),
         )
 
         data_cfg = config.get("data", {})
@@ -447,8 +449,7 @@ class TradingEngine:
         # Dispatch by market_type. Totals (System 2) need a live game-state
         # snapshot from cdn.nba.com; moneylines (System 1) work off the price
         # tick history already in the PriceStore.
-        signals: list[Signal] = []
-        source_strategy = None
+        produced: list[tuple[Signal, Any]] = []
 
         if (
             market.market_type == "totals"
@@ -457,15 +458,16 @@ class TradingEngine:
             and self.nba_live is not None
         ):
             signals, source_strategy = self._evaluate_totals(market)
+            produced.extend((s, source_strategy) for s in signals)
         else:
             # Evaluate with System 1
-            signals = self.strategy.evaluate(
+            sys1_signals = self.strategy.evaluate(
                 ticker=market.ticker,
                 side="yes",
                 price_store=self.price_store,
                 market_title=market.title,
             )
-            source_strategy = self.strategy
+            produced.extend((s, self.strategy) for s in sys1_signals)
 
             # Also evaluate with System 4 (Kinetic) if enabled and moneyline
             if (
@@ -482,11 +484,32 @@ class TradingEngine:
                 if gs is not None:
                     kinetic_signals = self.kinetic_strategy.evaluate(market, gs)
                     if kinetic_signals:
-                        signals.extend(kinetic_signals)
-                        # If a kinetic entry fired, we consider System 4 the source for reject handling
-                        source_strategy = self.kinetic_strategy
+                        produced.extend((s, self.kinetic_strategy) for s in kinetic_signals)
 
-        for signal in signals:
+        # Arbitration: never allow multiple ENTER_* orders on same ticker/side
+        # in the same cycle from different strategies.
+        chosen_entries: dict[tuple[str, str], tuple[Signal, Any, float]] = {}
+        passthrough: list[tuple[Signal, Any]] = []
+        for signal, source_strategy in produced:
+            if signal.signal_type not in (SignalType.ENTER_LONG, SignalType.ENTER_SHORT):
+                passthrough.append((signal, source_strategy))
+                continue
+            key = (signal.ticker, signal.side)
+            # Prefer explicit score, then confidence proxy, then source priority.
+            score = float(signal.metadata.get("edge_score", 0.0) or 0.0)
+            if score == 0.0:
+                score = float(signal.metadata.get("momentum_diff", 0.0) or 0.0)
+            source_bonus = 0.2 if source_strategy is self.kinetic_strategy else 0.1
+            total_score = score + source_bonus
+            prev = chosen_entries.get(key)
+            if prev is None or total_score > prev[2]:
+                chosen_entries[key] = (signal, source_strategy, total_score)
+
+        selected: list[tuple[Signal, Any]] = passthrough + [
+            (v[0], v[1]) for v in chosen_entries.values()
+        ]
+
+        for signal, source_strategy in selected:
             self.broker.handle_signal(signal)
             # If the broker rejected an entry (cooldown, learning, risk, etc.),
             # tell the responsible strategy to roll its state back. Without
@@ -499,9 +522,9 @@ class TradingEngine:
                 self.broker.last_entry_rejected = None
         # Peak/trough persistence is a System 1 concern only; totals don't
         # track those watermarks.
-        if source_strategy is self.strategy:
+        if any(source is self.strategy for _, source in selected):
             self._persist_position_extremes(market.ticker, "yes")
-        return signals
+        return [s for s, _ in selected]
 
     def _evaluate_totals(
         self, market: QualifiedMarket
@@ -696,10 +719,11 @@ class TradingEngine:
 
     def status(self) -> dict[str, Any]:
         broker_status = self.broker.get_status()
+        snap = self.trading_store.snapshot()
         return {
             "mode": self.mode,
             "markets_tracked": len(self.active_markets or self.markets),
             "baselines": len(self.baseline_tracker.all_records()),
+            **snap,
             **broker_status,
-            **self.trading_store.snapshot(),
         }

@@ -6,6 +6,10 @@
   <div>
     <h2>Positions &amp; History</h2>
     <p class="subtitle">Open positions and full trade history</p>
+    <p class="subtitle" id="positions-source">Source: loading…</p>
+  </div>
+  <div>
+    <button class="btn btn-danger" id="flatten-all-btn">Flatten All</button>
   </div>
 </div>
 
@@ -41,6 +45,7 @@
         <option value="">All</option>
         <option value="alerts">Alerts</option>
         <option value="paper">Paper</option>
+        <option value="live_dry">Live Dry</option>
         <option value="live">Live</option>
       </select>
     </div>
@@ -149,6 +154,9 @@
 
   async function loadPositions() {
     const data = await apiGet("/api/status");
+    const source = data.positions_source || "sqlite_store";
+    document.getElementById("positions-source").textContent =
+      `Source: ${source === "kalshi_live" ? "Kalshi live positions" : "SQLite store positions"}`;
     const positions = data.positions || [];
     const cardsEl = document.getElementById("position-cards");
     if (positions.length === 0) {
@@ -221,6 +229,13 @@
   }
 
   document.getElementById("apply-filters").addEventListener("click", loadTrades);
+  document.getElementById("flatten-all-btn").addEventListener("click", async () => {
+    if (!confirm("Flatten ALL open positions now?")) return;
+    const res = await apiPost("/api/positions/flatten");
+    alert(`Flatten request complete: ${res.count || 0} positions`);
+    await loadPositions();
+    await loadTrades();
+  });
   loadPositions();
   loadTrades();
   setInterval(loadPositions, REFRESH_MS);

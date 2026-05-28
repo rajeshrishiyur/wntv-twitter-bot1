@@ -41,6 +41,7 @@ live_auto:
   learning:
     bayesian: true
     min_prob_profitable: 0.62
+    min_confidence_tier: A
     min_kelly: 0.02
     fractional_kelly: 0.25
     min_samples: 12
@@ -142,12 +143,14 @@ markets:
   #   - close_time > 48 hours away           -> "futures" (skipped)
   #   - close_time in the past               -> "post"   (skipped)
   # If timing fields are missing the market is still allowed.
-  live_only: true         # only show currently-live or starting-within-window matches
+  live_only: false        # include all open tennis+basketball markets (live + pregame)
   live_window_hours: 12   # event_occurrence_datetime within +/- this many hours counts as "live"
   scan_limit: 200          # Markets page (larger so deep events aren't truncated)
   bot_scan_limit: 50       # Bot monitoring (lighter API load)
   page_size: 100           # Kalshi max — fewest requests for full coverage
   max_pages_per_series: 5  # 5 x 100 = 500 markets per series, covers full French Open R1+R2
+  include_all_sports_scan: true  # also scan global open markets, then keep only tennis+basketball
+  max_global_scan_pages: 8
   page_delay_seconds: 0.8  # tighter delay since fewer total pages
   rescan_interval_seconds: 120  # bot re-discovers new live markets every 2 min
   # Series used by the bot for live monitoring (playoff/ game markets)
@@ -331,6 +334,7 @@ learning:
   min_prob_profitable: 0.58 # P(edge>0) must exceed this after min_samples
   fractional_kelly: 0.35    # bet 35% of full Kelly (aggressive but not suicidal)
   min_kelly: 0.01           # need ~1% bankroll edge at this entry price
+  min_confidence_tier: B
   reference_risk_fraction: 0.08
   min_samples: 10
   min_boost_samples: 30
@@ -362,3 +366,23 @@ data:
 
 logging:
   level: INFO
+
+supervisor:
+  enabled: true
+  interval_seconds: 60
+
+# Policy versioning for guarded weekly tuning rollouts.
+policy:
+  active_version: baseline_v1
+  versions:
+    baseline_v1:
+      learning:
+        min_prob_profitable: 0.58
+        fractional_kelly: 0.35
+    conservative_live_v1:
+      risk:
+        max_risk_per_trade_pct: 2.5
+        max_total_exposure_usd: 6.0
+      learning:
+        min_prob_profitable: 0.65
+        min_confidence_tier: A

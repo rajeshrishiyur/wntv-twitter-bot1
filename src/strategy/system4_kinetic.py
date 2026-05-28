@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Any, Dict, Optional, Union
 
 from src.data.nba_live import NBAGameState
@@ -26,6 +27,7 @@ class System4KineticEngine:
         self.max_entry_price = float(config.get("max_entry_price", 0.80))
         self.enabled = bool(config.get("enabled", False))
         self.sports = config.get("sports", ["nba", "atp", "wta"])
+        self._rejected_until: Dict[str, float] = {}
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "System4KineticEngine":
@@ -37,8 +39,8 @@ class System4KineticEngine:
         return self.estimators[event_ticker]
 
     def reject_entry(self, ticker: str, side: str) -> None:
-        """No-op for now. State management is handled by broker."""
-        pass
+        """Mark ticker briefly rejected to avoid immediate duplicate retriggers."""
+        self._rejected_until[f"{ticker}:{side}"] = time.time() + 10.0
 
     def evaluate(
         self,
@@ -47,6 +49,8 @@ class System4KineticEngine:
     ) -> list[Signal]:
         signals: list[Signal] = []
         if not self.enabled or game_state.status not in ("live", "halftime"):
+            return signals
+        if self._rejected_until.get(f"{market.ticker}:yes", 0.0) > time.time():
             return signals
 
         if market.sport not in self.sports:

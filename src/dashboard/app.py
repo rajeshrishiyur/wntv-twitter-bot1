@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field
 from src.dashboard.balance_sync import balance_poll_loop, refresh_kalshi_balance
 from src.dashboard.bot_manager import BotManager, connection_status
 from src.data.trading_store import TradingStore
+from src.supervisor.portfolio_supervisor import PortfolioSupervisor
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -41,6 +43,7 @@ def create_app(
     _owns_store = store is None
     _config = config or {}
     _bot = BotManager(config=_config, store=_store, config_path=config_path)
+    _supervisor = PortfolioSupervisor(store=_store, config=_config)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -48,16 +51,35 @@ def create_app(
 
         dashboard_cfg = _config.get("dashboard", {})
         balance_interval = float(dashboard_cfg.get("balance_refresh_seconds", 10))
+        supervisor_cfg = (_config.get("supervisor") or {})
+        supervisor_enabled = bool(supervisor_cfg.get("enabled", True))
+        supervisor_interval = float(supervisor_cfg.get("interval_seconds", 60))
         refresh_kalshi_balance(_store, _config, force=True, min_interval_seconds=0)
         balance_task = asyncio.create_task(
             balance_poll_loop(_store, _config, interval_seconds=balance_interval)
         )
+        async def _supervisor_loop() -> None:
+            while True:
+                try:
+                    _supervisor.analyze()
+                except Exception as exc:
+                    _store.set_state("supervisor_error", str(exc))
+                await asyncio.sleep(max(10.0, supervisor_interval))
+
+        supervisor_task = asyncio.create_task(_supervisor_loop()) if supervisor_enabled else None
         yield
         balance_task.cancel()
+        if supervisor_task:
+            supervisor_task.cancel()
         try:
             await balance_task
         except asyncio.CancelledError:
             pass
+        if supervisor_task:
+            try:
+                await supervisor_task
+            except asyncio.CancelledError:
+                pass
         if _bot.is_running:
             await _bot.stop()
         if _owns_store:
@@ -120,7 +142,8 @@ def create_app(
             min_interval_seconds=balance_interval,
         )
         data = _store.snapshot()
-        data["bot"] = _bot.status()
+        bot_status = _bot.status()
+        data["bot"] = bot_status
         data["connection"] = connection_status(_config)
         from src.config.mode_config import effective_config
 
@@ -128,6 +151,7 @@ def create_app(
         eff = effective_config(_config, mode)
         risk_cfg = eff.get("risk", {})
         trading_cfg = eff.get("trading", {})
+        policy_cfg = eff.get("policy", {})
         data["daily_pnl"] = round(_store.today_realized_pnl(mode=data.get("mode")), 2)
         data["daily_profit_target_usd"] = float(
             risk_cfg.get("daily_profit_target_usd", trading_cfg.get("daily_profit_target_usd", 50.0))
@@ -139,6 +163,73 @@ def create_app(
         data["min_balance_to_trade_usd"] = float(risk_cfg.get("min_balance_to_trade_usd", 0.0))
         data["weekly_max_drawdown_usd"] = float(risk_cfg.get("weekly_max_drawdown_usd", 0.0))
         data["daily_stop_win_usd"] = float(risk_cfg.get("daily_stop_win_usd", 0.0))
+        data["policy_version"] = policy_cfg.get("active_version")
+        data["credential_source"] = data["connection"].get("credential_source")
+        data["env_mismatch"] = bool(data["connection"].get("env_mismatch"))
+        sup_raw = _store.get_state("supervisor_payload")
+        if sup_raw:
+            try:
+                data["supervisor"] = json.loads(sup_raw)
+            except Exception:
+                data["supervisor"] = None
+        else:
+            data["supervisor"] = None
+        data["supervisor_last_run"] = float(_store.get_state("supervisor_last_run") or 0)
+        data["supervisor_error"] = _store.get_state("supervisor_error") or None
+        # When bot runs in live/live_dry, prefer real broker positions over stale DB.
+        mode_now = (data.get("mode") or "").lower()
+        if mode_now in ("live", "live_dry") and getattr(_bot, "_engine", None) is not None:
+            try:
+                broker_status = _bot._engine.broker.get_status()
+                raw_positions = broker_status.get("positions") or []
+                if raw_positions:
+                    converted: list[dict[str, Any]] = []
+                    for p in raw_positions:
+                        ticker = str(p.get("ticker") or "")
+                        yes_cnt = int(float(p.get("yes_count_fp") or 0))
+                        no_cnt = int(float(p.get("no_count_fp") or 0))
+                        yes_price = float(p.get("yes_price") or p.get("last_price") or 0.0)
+                        if yes_cnt > 0:
+                            converted.append(
+                                {
+                                    "ticker": ticker,
+                                    "title": _store.get_market_title(ticker),
+                                    "side": "yes",
+                                    "count": yes_cnt,
+                                    "entry_price": yes_price,
+                                    "current_price": yes_price,
+                                    "unrealized_pnl": 0.0,
+                                    "opened_at": 0,
+                                    "peak_price": yes_price,
+                                    "trough_price": yes_price,
+                                    "pattern_type": "",
+                                    "sport": "",
+                                }
+                            )
+                        if no_cnt > 0:
+                            no_price = max(0.0, 1.0 - yes_price) if yes_price > 0 else float(p.get("no_price") or 0.0)
+                            converted.append(
+                                {
+                                    "ticker": ticker,
+                                    "title": _store.get_market_title(ticker),
+                                    "side": "no",
+                                    "count": no_cnt,
+                                    "entry_price": no_price,
+                                    "current_price": no_price,
+                                    "unrealized_pnl": 0.0,
+                                    "opened_at": 0,
+                                    "peak_price": no_price,
+                                    "trough_price": no_price,
+                                    "pattern_type": "",
+                                    "sport": "",
+                                }
+                            )
+                    if converted:
+                        data["positions"] = converted
+                        data["open_positions"] = len(converted)
+                        data["positions_source"] = "kalshi_live"
+            except Exception:
+                pass
         return JSONResponse(data)
 
     @app.get("/api/oracle/edge")
@@ -194,6 +285,11 @@ def create_app(
     async def api_bot_status() -> JSONResponse:
         return JSONResponse(_bot.status())
 
+    @app.get("/api/supervisor")
+    async def api_supervisor() -> JSONResponse:
+        payload = _supervisor.analyze()
+        return JSONResponse(payload)
+
     @app.post("/api/bot/start")
     async def api_bot_start() -> JSONResponse:
         try:
@@ -217,6 +313,13 @@ def create_app(
             raise HTTPException(status_code=404, detail=result.get("error", "close failed"))
         return JSONResponse(result)
 
+    @app.post("/api/positions/flatten")
+    async def api_flatten_positions() -> JSONResponse:
+        result = await _bot.flatten_all_positions(reason="manual flatten all (dashboard)")
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("errors") or "flatten failed")
+        return JSONResponse(result)
+
     @app.get("/api/mode")
     async def api_get_mode() -> JSONResponse:
         info = connection_status(_config)
@@ -228,13 +331,19 @@ def create_app(
 
     @app.post("/api/mode")
     async def api_set_mode(body: ModeRequest) -> JSONResponse:
+        conn = connection_status(_config)
+        if body.mode in ("live", "live_dry") and not conn.get("configured"):
+            raise HTTPException(
+                status_code=400,
+                detail="Live modes require configured credentials for active environment",
+            )
         if body.mode == "live":
             if not body.confirm_live:
                 raise HTTPException(
                     status_code=400,
                     detail="Live mode requires confirm_live=true",
                 )
-            if not connection_status(_config)["live_enabled"]:
+            if not conn["live_enabled"]:
                 raise HTTPException(
                     status_code=400,
                     detail="Live mode requires LIVE_ENABLED=true in .env",
