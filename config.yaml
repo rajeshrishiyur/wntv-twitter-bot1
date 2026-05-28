@@ -2,34 +2,137 @@ kalshi:
   env: demo  # demo | prod — overridden by KALSHI_ENV
 
 trading:
-  mode: paper  # alerts | paper | live — overridden by TRADING_MODE
+  mode: paper  # alerts | paper | live | live_dry — overridden by TRADING_MODE
   poll_interval_seconds: 8
-  max_position_size: 10
+  max_position_size: 100
   max_daily_loss: 100.0
-  default_order_count: 1
+  daily_profit_target_usd: 50.0   # stop new entries after +$50 realized today
+  default_order_count: 75
   initial_bankroll: 1000.0  # paper mode starting balance
-  price_refresh_batch_size: 15  # markets to refresh per cycle (avoids 429)
+  price_refresh_batch_size: 20  # markets to refresh per cycle (aggressive paper)
 
-# Risk limits tuned for ~$93 live bankroll (conservative; scale up if balance grows)
+# Fully automated live profile for tiny account survival.
+live_auto:
+  enabled: true
+  daily_profit_target_usd: 200.0
+  trading:
+    mode: live_dry
+    poll_interval_seconds: 6
+    default_order_count: 1
+    max_position_size: 1
+  risk:
+    max_risk_per_trade_pct: 3.0
+    max_contracts_per_order: 1
+    max_open_positions: 2
+    max_total_exposure_usd: 8.0
+    min_account_reserve_pct: 30.0
+    min_cash_reserve_usd: 5.0
+    min_balance_to_trade_usd: 12.0
+    max_single_trade_loss_usd: 1.25
+    max_daily_loss_usd: 4.0
+    daily_stop_win_usd: 7.0
+    weekly_max_drawdown_usd: 7.0
+    weekly_max_drawdown_pct: 0.40
+    max_consecutive_losses: 3
+    max_trades_per_game: 2
+    max_entry_slippage_pct: 0.02
+    max_spread_pct: 0.06
+    cooldown_after_stop_seconds: 600
+  learning:
+    bayesian: true
+    min_prob_profitable: 0.62
+    min_kelly: 0.02
+    fractional_kelly: 0.25
+    min_samples: 12
+    probe_multiplier: 0.5
+    max_size_multiplier: 1.0
+  markets:
+    live_only: true
+    min_volume_dollars: 750000
+    bot_scan_limit: 30
+  automation:
+    max_api_failures_before_halt: 3
+    max_order_failures_before_halt: 3
+    max_quote_age_seconds: 25
+    session_start_hour_utc: 13   # 6am PT
+    session_end_hour_utc: 3      # 8pm PT (cross-midnight handled by UTC day)
+    min_market_volume_live: 750000
+    max_markets_per_sport: 8
+
+# Aggressive paper profile — merged when trading.mode=paper (live unchanged)
+paper:
+  aggressive: true
+  daily_profit_target_usd: 50.0
+  trading:
+    poll_interval_seconds: 5
+    default_order_count: 100
+    max_position_size: 100
+  risk:
+    max_risk_per_trade_pct: 12.0      # ~$96 risk budget per trade on $1K
+    max_contracts_per_order: 100
+    max_open_positions: 5
+    max_total_exposure_usd: 600.0     # up to 60% deployed toward $50/day target
+    min_account_reserve_pct: 10.0
+    max_trades_per_game: 5
+    cooldown_after_stop_seconds: 90
+    daily_profit_target_usd: 50.0
+  learning:
+    bayesian: true
+    min_prob_profitable: 0.55         # slightly looser while chasing $50/day
+    fractional_kelly: 0.40
+    min_samples: 8
+    probe_multiplier: 1.0
+    skip_avg_pnl: -0.08
+    skip_threshold: 0.35
+    boost_multiplier: 1.5
+    max_size_multiplier: 2.0
+  markets:
+    bot_scan_limit: 80
+
+# Risk limits for $1K bankroll — baseline; paper.aggressive overrides when in paper mode
 risk:
-  max_risk_per_trade_pct: 1.5       # max 1.5% of usable bankroll risked per trade (~$1.12 on $93)
-  max_contracts_per_order: 2        # hard cap contracts per order
-  max_open_positions: 2             # max simultaneous positions
-  max_daily_loss_usd: 10.0          # halt trading after this daily loss (~11% of $93)
-  max_total_exposure_usd: 28.0      # max $ at risk across all open positions (~30% of $93)
-  stop_loss_pct: 0.08                # hard stop: exit if down 8% from entry
-  max_entry_slippage_pct: 0.02       # skip entry if fill price > signal + 2%
-  min_account_reserve_pct: 20.0      # always keep 20% of bankroll untouched
-  cooldown_after_stop_seconds: 300   # wait 5 min before re-entering same ticker after a losing exit
+  max_risk_per_trade_pct: 8.0       # ~$80 max risk per trade on $1K
+  max_contracts_per_order: 100
+  max_open_positions: 3
+  max_daily_loss_usd: 100.0         # stop trading for the day after -$100
+  max_total_exposure_usd: 300.0     # max ~30% of bankroll deployed
+  stop_loss_pct: 0.10               # 10% hard stop per position
+  max_entry_slippage_pct: 0.03
+  max_spread_pct: 0.10
+  min_account_reserve_pct: 20.0     # keep 20% cash reserve
+  min_cash_reserve_usd: 5.0
+  min_balance_to_trade_usd: 12.0
+  max_single_trade_loss_usd: 3.0
+  cooldown_after_stop_seconds: 300  # wait 5 min before re-entering same ticker after a losing exit
+  daily_profit_target_usd: 50.0     # lock in gains after +$50/day
+  daily_stop_win_usd: 200.0
+  weekly_max_drawdown_usd: 7.0
+  weekly_max_drawdown_pct: 0.35
+  max_consecutive_losses: 4
+  low_equity_max_risk_pct: 3.0
+  medium_equity_max_risk_pct: 5.0
+  low_equity_cutoff_usd: 20.0
+  medium_equity_cutoff_usd: 50.0
+  max_trades_per_game: 3            # max buy entries per match (both players share one cap)
+
+automation:
+  max_api_failures_before_halt: 3
+  max_order_failures_before_halt: 3
+  max_quote_age_seconds: 25
+  session_start_hour_utc: 0
+  session_end_hour_utc: 24
+  min_market_volume_live: 250000
+  max_markets_per_sport: 12
 
 markets:
   sports:
     - nba   # men's professional basketball only
+    - ncaab
+    - wnba
     - atp   # men's ATP tennis
     - wta   # women's WTA tennis
-    - ipl   # Indian Premier League cricket only
   # Minimum contract volume (each Kalshi contract = $1 face value).
-  # NBA/IPL playoff games trade 2-5M contracts; marquee ATP matches hit 1-2M.
+  # NBA playoff games trade 2-5M contracts; marquee ATP matches hit 1-2M.
   # 1M cuts to top-tier liquidity only (user preference).
   min_volume_dollars: 500000
   status: open
@@ -50,6 +153,8 @@ markets:
   # Series used by the bot for live monitoring (playoff/ game markets)
   bot_series:
     nba: ["KXNBAGAME", "KXNBATOTAL"]
+    ncaab: ["KXNCAABGAME"]
+    wnba: ["KXWNBAGAME"]
     # Men's tennis singles only. NEVER include KXATPDOUBLES, KXWTA*, KXTABLETENNIS,
     # KXEXHIBITION*, or any KXMVE*/parlay series — the scanner hard-blocks them.
     atp:
@@ -60,9 +165,10 @@ markets:
     wta:
       - KXWTAMATCH        # WTA Tour singles match-winner
       - KXWTAGAME         # WTA Tennis Winner (game-level)
-    ipl: ["KXIPLGAME"]
   series_tickers:
     nba: ["KXNBA", "KXNBAGAME", "KXNBATOTAL"]
+    ncaab: ["KXNCAAB", "KXNCAABGAME"]
+    wnba: ["KXWNBA", "KXWNBAGAME"]
     atp:
       - KXATPMATCH
       - KXATPGAME
@@ -71,7 +177,6 @@ markets:
     wta:
       - KXWTAMATCH
       - KXWTAGAME
-    ipl: ["KXIPL", "KXIPLGAME"]
 
 kalshi_api:
   min_request_interval_seconds: 1.2   # raised from 0.6 — avoids 429 when bot + dashboard scan simultaneously
@@ -98,7 +203,7 @@ strategy:
       breakeven_after_gain: 0.05         # once unrealized >= 5¢, never exit below entry
       lock_in_after_gain: 0.10           # once unrealized >= 10¢, lock in 5¢ profit minimum
       lock_in_amount: 0.05               # how much profit to guarantee once locked
-      max_yes_exit_price: 0.90           # hard ceiling: exit YES at 90¢ (only 10¢ upside left)
+      max_yes_exit_price: 0.90           # full exit ceiling only if scale-out never fires
       min_no_exit_price: 0.10            # mirror floor for NO side
       reverse_pattern_exit_enabled: true # exit long YES on 2T, short NO on 2B
       # Fibonacci retracement exit — locks in profit when price retraces a
@@ -114,11 +219,27 @@ strategy:
       # can't be split). The runner uses the same trailing stops + breakeven /
       # lock-in / fib floors, but with the raised runner_ceiling.
       scale_out_enabled: true
-      scale_out_trigger_sigmas: 1.0      # fire at +N σ above entry
-      scale_out_fraction: 0.70           # sell 70% at trigger, ride 30%
-      runner_ceiling: 0.99               # raised ceiling for the runner (vs 0.90 default)
+      scale_out_trigger_yes_price: 0.95  # bank bulk profit when YES hits 95¢
+      scale_out_trigger_no_price: 0.05   # mirror for NO (5¢ = 95% implied on YES)
+      scale_out_trigger_sigmas: 0.0      # disabled when using price target; set 1.0 for backup
+      scale_out_fraction: 0.75           # sell 75% at 95¢, free-roll 25% to 99¢
+      runner_ceiling: 0.99               # runner exits at 99¢ (last 4¢ of upside)
       runner_floor: 0.01                 # mirror for NO side
-      runner_std_dev_multiplier: 0.5     # tighter trail after scale-out (0.5σ vs 1.0σ)
+      runner_std_dev_multiplier: 1.0     # wider trail on runner — let trend breathe to 99¢
+      # Adaptive profit-taking — pct floors scale with entry price (better for tennis)
+      breakeven_after_gain_pct: 0.08     # move stop to breakeven after +8% from entry
+      lock_in_after_gain_pct: 0.15       # start locking profit after +15% from entry
+      lock_in_pct_of_peak: 0.50          # guarantee at least 50% of peak unrealized gain
+      max_profit_giveback_pct: 0.35       # exit if price gives back >35% of peak gain
+      min_peak_for_giveback: 0.06         # only apply giveback rule after +6¢ peak
+      scale_out_min_gain_pct: 0.10        # scale-out at max(1σ, +10% from entry)
+      fib_retrace_after_scale_out: 0.382  # tighter fib on runner (38.2% vs 50%)
+      pattern_trail_multipliers:
+        momentum: 0.75                    # tighter trail on fast/choppy patterns
+        channel_breakout: 0.85
+        bull_flag: 1.0
+        double_bottom: 1.10               # wider trail on high-conviction reversals
+        double_bottom_baseline_cross: 1.0
 
   # System 2: NBA totals fair-value strategy (KXNBATOTAL-* markets only).
   # Polls cdn.nba.com (with ESPN failover) for live game state, projects the
@@ -160,7 +281,7 @@ strategy:
 
   system4_kinetic:
     enabled: true
-    sports: ["nba", "atp", "wta"] # ATP and WTA use TennisLiveClient
+    sports: ["nba", "ncaab", "wnba", "atp", "wta"] # ATP and WTA use TennisLiveClient
     mu: 0.033
     alpha: 0.05
     beta: 0.02
@@ -201,15 +322,25 @@ patterns:
     min_slope_pct: 0.001
     min_ticks: 15
 
-# Learning gate — auto-skip patterns below skip_threshold, boost patterns above boost_threshold
-# (only after min_samples closed trades for that pattern × sport)
+# Learning gate — Bayesian π̂ + fractional Kelly when bayesian: true
 learning:
   enabled: true
-  min_samples: 10           # need this many closed trades before adjusting
-  skip_threshold: 0.40      # block entry if pattern win rate < 40%
-  boost_threshold: 0.60     # boost size if pattern win rate >= 60%
-  boost_multiplier: 1.25    # size multiplier when boosting (capped by risk)
-  max_size_multiplier: 1.5  # absolute ceiling on size multiplier
+  bayesian: true
+  prior_alpha: 2.0          # Beta(2,2) prior on win rate (weakly informative)
+  prior_beta: 2.0
+  min_prob_profitable: 0.58 # P(edge>0) must exceed this after min_samples
+  fractional_kelly: 0.35    # bet 35% of full Kelly (aggressive but not suicidal)
+  min_kelly: 0.01           # need ~1% bankroll edge at this entry price
+  reference_risk_fraction: 0.08
+  min_samples: 10
+  min_boost_samples: 30
+  probe_multiplier: 0.5
+  skip_threshold: 0.40
+  skip_avg_pnl: 0.0
+  boost_threshold: 0.55
+  boost_avg_pnl: 0.0
+  boost_multiplier: 1.25
+  max_size_multiplier: 2.0
 
 # Kazonomics skip filters ("dick rules") — applied before every entry
 skip_filters:

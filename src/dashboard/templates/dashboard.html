@@ -33,6 +33,11 @@
     <div class="value" id="realized-pnl">—</div>
   </div>
   <div class="card">
+    <label>Daily P&amp;L (target)</label>
+    <div class="value" id="daily-pnl">—</div>
+    <div class="card-sub" id="daily-pnl-target">—</div>
+  </div>
+  <div class="card">
     <label>Unrealized P&amp;L</label>
     <div class="value" id="unrealized-pnl">—</div>
   </div>
@@ -43,6 +48,11 @@
   <div class="card">
     <label>Open Positions</label>
     <div class="value" id="open-positions">—</div>
+  </div>
+  <div class="card">
+    <label>Auto Live Safety</label>
+    <div class="value" id="live-safety">—</div>
+    <div class="card-sub" id="live-safety-detail">—</div>
   </div>
 </div>
 
@@ -77,6 +87,21 @@
 </section>
 
 <section>
+  <h3>Edge Oracle <span class="subtitle" style="font-weight:normal;font-size:0.85rem;">Bayesian π̂ + Kelly @ 50¢ reference</span></h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern</th><th>Sport</th><th>n</th>
+        <th>π̂</th><th>P(profit)</th><th>Kelly f*</th><th>Size ×</th><th>Verdict</th>
+      </tr>
+    </thead>
+    <tbody id="oracle-body">
+      <tr><td colspan="8" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
   <h3>Recent Signals</h3>
   <table>
     <thead>
@@ -103,7 +128,8 @@
       const balanceEl = document.getElementById("kalshi-balance");
       const balanceLabel = document.querySelector('label[for="kalshi-balance"], .card label');
       const balanceUpdated = document.getElementById("balance-updated");
-      const isLive = (data.mode || "").toLowerCase() === "live";
+      const mode = (data.mode || "").toLowerCase();
+      const isLive = mode === "live" || mode === "live_dry";
 
       if (isLive) {
         // Show real Kalshi account balance
@@ -140,6 +166,35 @@
         el.className = "value " + pnlClass(data[key]);
       }
 
+      const dailyPnl = data.daily_pnl ?? 0;
+      const dailyTarget = data.daily_profit_target_usd ?? 50;
+      const dailyLoss = data.max_daily_loss_usd ?? 100;
+      const dailyEl = document.getElementById("daily-pnl");
+      dailyEl.textContent = fmtMoney(dailyPnl);
+      dailyEl.className = "value " + pnlClass(dailyPnl);
+      document.getElementById("daily-pnl-target").textContent =
+        `Target +${fmtMoney(dailyTarget)} · loss halt −${fmtMoney(dailyLoss)}`;
+      const safetyEl = document.getElementById("live-safety");
+      const safetyDetail = document.getElementById("live-safety-detail");
+      if ((data.mode || "").includes("live")) {
+        const halted = !!data.live_safety_halted;
+        safetyEl.textContent = halted ? "HALTED" : "ACTIVE";
+        safetyEl.className = "value " + (halted ? "negative" : "positive");
+        const reserve = data.min_cash_reserve_usd ?? 0;
+        const floor = data.min_balance_to_trade_usd ?? 0;
+        const dd = data.weekly_max_drawdown_usd ?? 0;
+        if (halted) {
+          safetyDetail.textContent = (data.live_safety_reason || "Safety guard active");
+        } else {
+          safetyDetail.textContent =
+            `Reserve ${fmtMoney(reserve)} · trade floor ${fmtMoney(floor)} · weekly DD cap ${fmtMoney(dd)}`;
+        }
+      } else {
+        safetyEl.textContent = "Paper";
+        safetyEl.className = "value";
+        safetyDetail.textContent = "Live safety guards apply only in live/live_dry mode";
+      }
+
       const posRows = (data.positions || []).map(p => `
         <tr>
           <td>${fmtMarket(p.ticker, p.title)}</td>
@@ -162,6 +217,24 @@
           <td class="${pnlClass(t.pnl)}">${t.pnl ? fmtMoney(t.pnl) : "—"}</td>
         </tr>`).join("");
       renderTable(document.getElementById("trades-body"), tradeRows, "No trades yet", 7);
+
+      try {
+        const oracle = await apiGet("/api/oracle/edge?entry_price=0.50");
+        const oracleRows = (oracle.patterns || []).map(p => `
+          <tr>
+            <td>${p.pattern_type}</td>
+            <td>${p.sport || "—"}</td>
+            <td>${p.trades}</td>
+            <td>${(p.posterior_pi * 100).toFixed(1)}%</td>
+            <td class="${pnlClass(p.prob_profitable - 0.5)}">${(p.prob_profitable * 100).toFixed(0)}%</td>
+            <td>${(p.kelly_fraction * 100).toFixed(1)}%</td>
+            <td>×${p.size_multiplier.toFixed(2)}</td>
+            <td>${p.oracle_allowed ? "✓" : "✗"}</td>
+          </tr>`).join("");
+        renderTable(document.getElementById("oracle-body"), oracleRows, "No pattern history yet", 8);
+      } catch (e) {
+        console.warn("oracle", e);
+      }
 
       const signalRows = (data.signals || []).map(s => `
         <tr>

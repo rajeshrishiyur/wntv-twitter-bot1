@@ -256,6 +256,43 @@ class TradingStore:
         ).fetchone()
         return row["title"] if row else ""
 
+    def get_event_ticker(self, market_ticker: str) -> str:
+        """Event (match/game) key for a market ticker — shared by both sides."""
+        from src.markets.scanner import resolve_event_ticker
+
+        row = self._conn.execute(
+            "SELECT event_ticker FROM market_titles WHERE ticker = ?",
+            (market_ticker,),
+        ).fetchone()
+        stored = row["event_ticker"] if row else ""
+        return resolve_event_ticker(market_ticker, stored or "")
+
+    def count_buy_trades_for_event(self, event_ticker: str, mode: str) -> int:
+        """Count buy (entry) fills for any market in the same event."""
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM trades
+            WHERE action = 'buy' AND mode = ?
+              AND (ticker = ? OR ticker LIKE ?)
+            """,
+            (mode, event_ticker, f"{event_ticker}-%"),
+        ).fetchone()
+        return int(row["n"] or 0)
+
+    def event_buy_counts(self, mode: str) -> dict[str, int]:
+        """Buy counts keyed by event_ticker (for restoring per-game caps)."""
+        from src.markets.scanner import resolve_event_ticker
+
+        rows = self._conn.execute(
+            "SELECT ticker FROM trades WHERE action = 'buy' AND mode = ?",
+            (mode,),
+        ).fetchall()
+        counts: dict[str, int] = {}
+        for r in rows:
+            event = resolve_event_ticker(r["ticker"])
+            counts[event] = counts.get(event, 0) + 1
+        return counts
+
     def get_market_titles(self, tickers: list[str]) -> dict[str, str]:
         if not tickers:
             return {}
@@ -472,6 +509,18 @@ class TradingStore:
             for r in rows
         ]
 
+    def today_realized_pnl(self, *, mode: Optional[str] = None) -> float:
+        """Sum sell-side P&L for trades closed today (local calendar day)."""
+        import time
+
+        today = time.strftime("%Y-%m-%d")
+        trades = self.list_trades(limit=10000, mode=mode, action="sell")
+        total = 0.0
+        for t in trades:
+            if t.timestamp and time.strftime("%Y-%m-%d", time.localtime(t.timestamp)) == today:
+                total += float(t.pnl or 0)
+        return total
+
     def add_signal(
         self,
         signal_id: str,
@@ -574,6 +623,13 @@ class TradingStore:
         live_balance = float(live_balance_raw) if live_balance_raw else None
         balance_fetched_raw = self.get_state("kalshi_balance_fetched_at")
         balance_fetched_at = float(balance_fetched_raw) if balance_fetched_raw else None
+        extra_raw = self.get_state("extra")
+        extra: dict[str, Any] = {}
+        if extra_raw:
+            try:
+                extra = json.loads(extra_raw)
+            except Exception:
+                extra = {}
 
         # Paper / alerts modes track a virtual bankroll that reflects bot PnL.
         # Only live mode should show the real Kalshi account balance — using
@@ -600,6 +656,17 @@ class TradingStore:
             "total_pnl": round(realized + unrealized, 2),
             "open_positions": len(positions),
             "markets_tracked": int(self.get_state("markets_tracked", "0") or 0),
+            "live_safety_halted": bool(extra.get("safety_halted"))
+            or (self.get_state("live_safety_halted", "false") == "true"),
+            "live_safety_reason": extra.get("safety_reason")
+            or self.get_state("live_safety_reason", ""),
+            "live_safety_resume_at": extra.get("safety_resume_at"),
+            "live_api_failures": int(
+                extra.get("api_failures", self.get_state("live_api_failures", "0") or 0)
+            ),
+            "live_order_failures": int(
+                extra.get("order_failures", self.get_state("live_order_failures", "0") or 0)
+            ),
             "updated_at": float(updated_at) if updated_at else None,
             "positions": [
                 {

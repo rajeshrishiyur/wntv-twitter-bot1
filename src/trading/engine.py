@@ -27,6 +27,7 @@ from src.trading.alerts import AlertBroker
 from src.trading.learning_gate import LearningGate
 from src.trading.live import LiveBroker
 from src.trading.paper import PaperBroker
+from src.config.mode_config import effective_config
 from src.trading.risk import RiskManager
 
 logger = logging.getLogger(__name__)
@@ -46,12 +47,13 @@ class TradingEngine:
         self.client = client
         self.config = config
         self.mode = mode
+        self.effective_config = effective_config(config, mode)
 
-        market_cfg = config.get("markets", {})
+        market_cfg = self.effective_config.get("markets", {})
         api_cfg = config.get("kalshi_api", {})
         self.scanner = MarketScanner(
             client=client,
-            allowed_sports=market_cfg.get("sports", ["nba", "atp", "ipl"]),
+            allowed_sports=market_cfg.get("sports", ["nba", "ncaab", "wnba", "atp", "wta"]),
             min_volume_dollars=market_cfg.get("min_volume_dollars", 2_000_000),
             status=market_cfg.get("status", "open"),
             series_tickers=market_cfg.get("bot_series") or market_cfg.get("series_tickers"),
@@ -63,7 +65,7 @@ class TradingEngine:
         )
 
         data_cfg = config.get("data", {})
-        trading_cfg = config.get("trading", {})
+        trading_cfg = self.effective_config.get("trading", {})
         self.price_store = PriceStore(
             sqlite_path=data_cfg.get("sqlite_path"),
             max_ticks_in_memory=data_cfg.get("max_ticks_in_memory", 500),
@@ -74,13 +76,15 @@ class TradingEngine:
         )
 
         self.baseline_tracker = BaselineTracker()
-        strat_cfg = config.get("strategy", {}).get("system1", {})
-        risk_cfg = config.get("risk", {})
+        strat_cfg = self.config.get("strategy", {}).get("system1", {})
+        risk_cfg = self.effective_config.get("risk", {})
         self.risk = RiskManager.from_config(
-            config,
+            self.effective_config,
             bankroll_usd=float(trading_cfg.get("initial_bankroll", 1000.0)),
         )
-        self.learning_gate = LearningGate.from_config(config, store=self.trading_store)
+        self.learning_gate = LearningGate.from_config(
+            self.effective_config, store=self.trading_store
+        )
         exit_cfg = strat_cfg.get("exit", {})
         self.strategy = System1Engine(
             baseline_tracker=self.baseline_tracker,
@@ -103,10 +107,29 @@ class TradingEngine:
             min_swing_for_fib=float(exit_cfg.get("min_swing_for_fib", 0.05)),
             scale_out_enabled=bool(exit_cfg.get("scale_out_enabled", True)),
             scale_out_trigger_sigmas=float(exit_cfg.get("scale_out_trigger_sigmas", 1.0)),
+            scale_out_trigger_yes_price=float(exit_cfg.get("scale_out_trigger_yes_price", 0.0)),
+            scale_out_trigger_no_price=float(exit_cfg.get("scale_out_trigger_no_price", 0.0)),
             scale_out_fraction=float(exit_cfg.get("scale_out_fraction", 0.70)),
             runner_ceiling=float(exit_cfg.get("runner_ceiling", 0.99)),
             runner_floor=float(exit_cfg.get("runner_floor", 0.01)),
             runner_std_dev_multiplier=float(exit_cfg.get("runner_std_dev_multiplier", 0.5)),
+            breakeven_after_gain_pct=float(exit_cfg.get("breakeven_after_gain_pct", 0.08)),
+            lock_in_after_gain_pct=float(exit_cfg.get("lock_in_after_gain_pct", 0.15)),
+            lock_in_pct_of_peak=float(exit_cfg.get("lock_in_pct_of_peak", 0.50)),
+            max_profit_giveback_pct=float(exit_cfg.get("max_profit_giveback_pct", 0.35)),
+            min_peak_for_giveback=float(exit_cfg.get("min_peak_for_giveback", 0.06)),
+            scale_out_min_gain_pct=float(exit_cfg.get("scale_out_min_gain_pct", 0.10)),
+            fib_retrace_after_scale_out=float(exit_cfg.get("fib_retrace_after_scale_out", 0.382)),
+            pattern_trail_multipliers={
+                **{
+                    "momentum": 0.75,
+                    "channel_breakout": 0.85,
+                    "bull_flag": 1.0,
+                    "double_bottom": 1.10,
+                    "double_bottom_baseline_cross": 1.0,
+                },
+                **(exit_cfg.get("pattern_trail_multipliers") or {}),
+            },
             min_signal_price=float(strat_cfg.get("min_signal_price", 0.05)),
             max_signal_price=float(strat_cfg.get("max_signal_price", 0.95)),
         )
@@ -175,6 +198,12 @@ class TradingEngine:
         self.poll_interval = trading_cfg.get("poll_interval_seconds", 5)
         self.price_refresh_batch_size = int(trading_cfg.get("price_refresh_batch_size", 15))
         self.bot_series = market_cfg.get("bot_series", {})
+        auto_cfg = self.effective_config.get("automation", {})
+        self.max_markets_per_sport = int(auto_cfg.get("max_markets_per_sport", 12))
+        self.min_market_volume_live = float(auto_cfg.get("min_market_volume_live", 250000))
+        self.max_entry_spread_pct = float(
+            self.effective_config.get("risk", {}).get("max_spread_pct", 0.10)
+        )
         self.broker = self._create_broker(mode, trading_cfg)
         self._sync_strategy_with_open_positions()
         self.markets: list[QualifiedMarket] = []
@@ -270,7 +299,34 @@ class TradingEngine:
                 risk=self.risk,
                 learning_gate=self.learning_gate,
                 cooldown_after_stop_seconds=float(
-                    config.get("risk", {}).get("cooldown_after_stop_seconds", 300)
+                    self.effective_config.get("risk", {}).get(
+                        "cooldown_after_stop_seconds", 300
+                    )
+                ),
+                max_api_failures_before_halt=int(
+                    self.effective_config.get("automation", {}).get(
+                        "max_api_failures_before_halt", 3
+                    )
+                ),
+                max_order_failures_before_halt=int(
+                    self.effective_config.get("automation", {}).get(
+                        "max_order_failures_before_halt", 3
+                    )
+                ),
+                max_quote_age_seconds=float(
+                    self.effective_config.get("automation", {}).get(
+                        "max_quote_age_seconds", 25.0
+                    )
+                ),
+                session_start_hour_utc=int(
+                    self.effective_config.get("automation", {}).get(
+                        "session_start_hour_utc", 0
+                    )
+                ),
+                session_end_hour_utc=int(
+                    self.effective_config.get("automation", {}).get(
+                        "session_end_hour_utc", 24
+                    )
                 ),
                 dry_run=dry_run,
             )
@@ -281,14 +337,14 @@ class TradingEngine:
             risk=self.risk,
             learning_gate=self.learning_gate,
         )
-        risk_cfg = self.config.get("risk", {})
+        risk_cfg = self.effective_config.get("risk", {})
         broker.cooldown_after_stop_seconds = float(
             risk_cfg.get("cooldown_after_stop_seconds", 300.0)
         )
         return broker
 
     def scan_markets(self) -> list[QualifiedMarket]:
-        limit = self.config.get("markets", {}).get("bot_scan_limit", 50)
+        limit = self.effective_config.get("markets", {}).get("bot_scan_limit", 50)
         self.markets = self.scanner.scan(limit=limit)
         self.active_markets = self._select_active_markets(self.markets)
         for market in self.active_markets:
@@ -314,17 +370,22 @@ class TradingEngine:
     def _select_active_markets(self, markets: list[QualifiedMarket]) -> list[QualifiedMarket]:
         """Prefer live game markets (playoff/ match) over season-long futures."""
         prefixes: list[str] = []
-        for sport in self.config.get("markets", {}).get("sports", ["nba", "atp", "ipl"]):
+        for sport in self.effective_config.get("markets", {}).get(
+            "sports", ["nba", "ncaab", "wnba", "atp", "wta"]
+        ):
             prefixes.extend(self.bot_series.get(sport, []))
         if not prefixes:
             prefixes = [
                 "KXNBAGAME",
                 "KXNBATOTAL",
+                "KXNCAABGAME",
+                "KXWNBAGAME",
                 "KXATPMATCH",
                 "KXATPGAME",
                 "KXTENNISGRANDSLAM",
                 "KXDDFMENSINGLES",
-                "KXIPLGAME",
+                "KXWTAMATCH",
+                "KXWTAGAME",
             ]
 
         active = [
@@ -334,6 +395,24 @@ class TradingEngine:
         ]
         if not active:
             active = list(markets)
+        # Live automation narrows to liquid, tight-spread markets first.
+        narrowed: list[QualifiedMarket] = []
+        by_sport: dict[str, int] = {}
+        for m in sorted(active, key=lambda x: x.volume_dollars, reverse=True):
+            if m.volume_dollars < self.min_market_volume_live:
+                continue
+            if m.yes_bid > 0 and m.yes_ask > m.yes_bid:
+                mid = (m.yes_bid + m.yes_ask) / 2.0
+                spread_pct = (m.yes_ask - m.yes_bid) / max(mid, 0.01)
+                if spread_pct > self.max_entry_spread_pct:
+                    continue
+            sport_count = by_sport.get(m.sport, 0)
+            if sport_count >= self.max_markets_per_sport:
+                continue
+            narrowed.append(m)
+            by_sport[m.sport] = sport_count + 1
+        if narrowed:
+            return narrowed
         active.sort(key=lambda m: m.volume_dollars, reverse=True)
         return active
 
@@ -580,7 +659,7 @@ class TradingEngine:
         last_scan = 0.0
         if rescan_interval is None:
             rescan_interval = int(
-                self.config.get("markets", {}).get("rescan_interval_seconds", 120)
+                self.effective_config.get("markets", {}).get("rescan_interval_seconds", 120)
             )
         logger.info(
             "Starting engine in %s mode (rescan every %ds)",

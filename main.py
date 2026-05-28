@@ -63,8 +63,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     setup_logging(log_level)
 
     mode = resolve_mode(config, args.mode)
-    if mode not in ("alerts", "paper", "live"):
-        raise SystemExit(f"Invalid mode '{mode}'. Use alerts, paper, or live.")
+    if mode not in ("alerts", "paper", "live_dry", "live"):
+        raise SystemExit(f"Invalid mode '{mode}'. Use alerts, paper, live_dry, or live.")
 
     if mode == "live":
         live_ok = os.getenv("LIVE_ENABLED", "false").lower() == "true"
@@ -109,14 +109,14 @@ def cmd_markets(args: argparse.Namespace) -> None:
     market_cfg = config.get("markets", {})
     scanner = MarketScanner(
         client=client,
-        allowed_sports=market_cfg.get("sports", ["nba", "atp", "ipl"]),
+        allowed_sports=market_cfg.get("sports", ["nba", "ncaab", "wnba", "atp", "wta"]),
         min_volume_dollars=market_cfg.get("min_volume_dollars", 2_000_000),
         status=market_cfg.get("status", "open"),
     )
     markets = scanner.scan(limit=market_cfg.get("scan_limit", 200))
 
     if not markets:
-        print("No qualifying NBA/ATP/IPL markets found above volume threshold.")
+        print("No qualifying markets found above volume threshold.")
         return
 
     print(f"{'TICKER':<30} {'SPORT':<8} {'VOLUME ($)':>14} {'LAST':>8}  TITLE")
@@ -501,13 +501,13 @@ def main() -> None:
     run_p = sub.add_parser("run", help="Run the trading bot")
     run_p.add_argument(
         "--mode",
-        choices=["alerts", "paper", "live"],
+        choices=["alerts", "paper", "live_dry", "live"],
         help="Trading mode (overrides TRADING_MODE env / config)",
     )
     run_p.set_defaults(func=cmd_run)
 
     status_p = sub.add_parser("status", help="Show positions and PnL")
-    status_p.add_argument("--mode", choices=["alerts", "paper", "live"])
+    status_p.add_argument("--mode", choices=["alerts", "paper", "live_dry", "live"])
     status_p.set_defaults(func=cmd_status)
 
     markets_p = sub.add_parser("markets", help="List qualifying markets")
@@ -602,7 +602,11 @@ def main() -> None:
         help="Live baseline chart — game-start reference line + price tracking",
     )
     bm_p.add_argument("--ticker", help="Kalshi market ticker")
-    bm_p.add_argument("--sport", choices=["nba", "atp", "ipl"], help="Sport filter for --list")
+    bm_p.add_argument(
+        "--sport",
+        choices=["nba", "ncaab", "wnba", "atp", "wta"],
+        help="Sport filter for --list",
+    )
     bm_p.add_argument("--list", dest="list_markets", action="store_true", help="List active markets")
     bm_p.add_argument("--side", choices=["yes", "no"], default="yes")
     bm_p.add_argument("--interval", type=float, default=None, help="Poll seconds (default 8)")

@@ -23,7 +23,7 @@ REFRESH_SECONDS = int(os.getenv("DASHBOARD_REFRESH_SECONDS", "5"))
 
 
 class ModeRequest(BaseModel):
-    mode: str = Field(..., pattern="^(alerts|paper|live)$")
+    mode: str = Field(..., pattern="^(alerts|paper|live_dry|live)$")
     confirm_live: bool = False
 
 
@@ -122,7 +122,65 @@ def create_app(
         data = _store.snapshot()
         data["bot"] = _bot.status()
         data["connection"] = connection_status(_config)
+        from src.config.mode_config import effective_config
+
+        mode = (_store.get_state("mode") or "paper").lower()
+        eff = effective_config(_config, mode)
+        risk_cfg = eff.get("risk", {})
+        trading_cfg = eff.get("trading", {})
+        data["daily_pnl"] = round(_store.today_realized_pnl(mode=data.get("mode")), 2)
+        data["daily_profit_target_usd"] = float(
+            risk_cfg.get("daily_profit_target_usd", trading_cfg.get("daily_profit_target_usd", 50.0))
+        )
+        data["max_daily_loss_usd"] = float(
+            risk_cfg.get("max_daily_loss_usd", trading_cfg.get("max_daily_loss", 100.0))
+        )
+        data["min_cash_reserve_usd"] = float(risk_cfg.get("min_cash_reserve_usd", 0.0))
+        data["min_balance_to_trade_usd"] = float(risk_cfg.get("min_balance_to_trade_usd", 0.0))
+        data["weekly_max_drawdown_usd"] = float(risk_cfg.get("weekly_max_drawdown_usd", 0.0))
+        data["daily_stop_win_usd"] = float(risk_cfg.get("daily_stop_win_usd", 0.0))
         return JSONResponse(data)
+
+    @app.get("/api/oracle/edge")
+    async def api_oracle_edge(entry_price: float = 0.50) -> JSONResponse:
+        """Bayesian edge ranks by pattern×sport at a reference entry price."""
+        from src.math.edge import evaluate_bayesian_edge
+        from src.config.mode_config import effective_config
+
+        mode = (_store.get_state("mode") or "paper").lower()
+        eff = effective_config(_config, mode)
+        learn = eff.get("learning", {})
+        rows = []
+        for stat in _store.get_pattern_stats(min_samples=1):
+            outcomes = _store.list_signal_outcomes(
+                limit=500,
+                pattern_type=stat["pattern_type"],
+                sport=stat["sport"] or None,
+            )
+            pnls = [o.pnl for o in outcomes]
+            edge = evaluate_bayesian_edge(
+                pnls,
+                entry_price,
+                alpha0=float(learn.get("prior_alpha", 2)),
+                beta0=float(learn.get("prior_beta", 2)),
+                min_samples=int(learn.get("min_samples", 10)),
+                min_prob_profitable=float(learn.get("min_prob_profitable", 0.55)),
+                fractional_kelly=float(learn.get("fractional_kelly", 0.25)),
+                max_mult=float(learn.get("max_size_multiplier", 2)),
+            )
+            rows.append({**stat, **{
+                "posterior_pi": round(edge.posterior_pi, 4),
+                "prob_profitable": round(edge.prob_profitable, 4),
+                "kelly_fraction": round(edge.kelly_fraction, 4),
+                "size_multiplier": round(edge.size_multiplier, 3),
+                "oracle_allowed": edge.allowed,
+                "oracle_reason": edge.reason,
+            }})
+        rows.sort(key=lambda r: r["prob_profitable"], reverse=True)
+        return JSONResponse({
+            "entry_price": entry_price,
+            "patterns": rows[:30],
+        })
 
     @app.post("/api/balance/refresh")
     async def api_balance_refresh() -> JSONResponse:

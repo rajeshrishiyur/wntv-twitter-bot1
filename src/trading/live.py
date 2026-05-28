@@ -12,6 +12,10 @@ from typing import Optional
 from src.data.trading_store import TradingStore
 from src.kalshi.client import KalshiClient
 from src.markets.scanner import infer_sport_from_ticker
+from src.trading.game_limit import (
+    release_game_entry_slot,
+    reserve_game_entry_slot,
+)
 from src.trading.learning_gate import LearningGate
 from src.trading.risk import RiskManager
 from src.strategy.signals import Signal, SignalType
@@ -48,6 +52,41 @@ class LiveBroker:
     # back from IN_POSITION to BASELINE_SET, otherwise the strategy emits
     # phantom SCALE_OUT/EXIT signals later. Mirrors PaperBroker.
     last_entry_rejected: Optional[tuple[str, str]] = None
+    _event_buy_counts: dict[str, int] = field(default_factory=dict)
+    max_api_failures_before_halt: int = 3
+    max_order_failures_before_halt: int = 3
+    max_quote_age_seconds: float = 25.0
+    _api_failures: int = 0
+    _order_failures: int = 0
+    _halted_until: float = 0.0
+    _halt_reason: str = ""
+    session_start_hour_utc: int = 0
+    session_end_hour_utc: int = 24
+
+    def __post_init__(self) -> None:
+        if self.store and not self._event_buy_counts:
+            self._event_buy_counts = self.store.event_buy_counts(self._trade_mode)
+        self._sync_safety_state()
+
+    def _sync_safety_state(self) -> None:
+        if not self.store:
+            return
+        self.store.set_state("live_safety_halted", "true" if self._halted_until > time.time() else "false")
+        self.store.set_state("live_safety_reason", self._halt_reason or "")
+        self.store.set_state("live_api_failures", str(self._api_failures))
+        self.store.set_state("live_order_failures", str(self._order_failures))
+
+    def _halt_entries(self, reason: str, cooldown_seconds: float = 300.0) -> None:
+        self._halt_reason = reason
+        self._halted_until = max(self._halted_until, time.time() + cooldown_seconds)
+        logger.error("LIVE SAFETY HALT: %s (for %.0fs)", reason, cooldown_seconds)
+        self._sync_safety_state()
+
+    def _clear_halt_if_elapsed(self) -> None:
+        if self._halted_until and time.time() >= self._halted_until:
+            self._halted_until = 0.0
+            self._halt_reason = ""
+            self._sync_safety_state()
 
     @property
     def _trade_mode(self) -> str:
@@ -78,7 +117,66 @@ class LiveBroker:
                 kwargs.get("yes_price_dollars") or kwargs.get("no_price_dollars"),
             )
             return simulated
-        return self.client.create_order(**kwargs)
+        try:
+            order = self.client.create_order(**kwargs)
+            self._order_failures = 0
+            self._sync_safety_state()
+            return order
+        except Exception:
+            self._order_failures += 1
+            self._sync_safety_state()
+            if self._order_failures >= self.max_order_failures_before_halt:
+                self._halt_entries(
+                    f"Order failures >= {self.max_order_failures_before_halt}",
+                    cooldown_seconds=900.0,
+                )
+            raise
+
+    def _fetch_live_context(self, ticker: str) -> tuple[float, list[dict], float, float, float]:
+        """Return (balance_usd, open_positions, yes_bid, yes_ask, quote_age_seconds)."""
+        now = time.time()
+        try:
+            balance = self.client.get_balance()
+            bal_cents = float(balance.get("balance", 0))
+            balance_usd = bal_cents / 100.0
+            positions = self.client.get_positions()
+            open_positions: list[dict] = []
+            for pos in positions.get("market_positions", []):
+                for side_key in ("yes", "no"):
+                    cnt = int(float(pos.get(f"{side_key}_count_fp") or 0))
+                    if cnt > 0:
+                        entry = float(pos.get("last_price") or pos.get("yes_price") or 0.5)
+                        open_positions.append({"entry_price": entry, "count": cnt})
+
+            market_resp = self.client.get_market(ticker)
+            market = market_resp.get("market", market_resp)
+            yes_bid = float(market.get("yes_bid_dollars") or 0)
+            yes_ask = float(market.get("yes_ask_dollars") or 0)
+            last_updated = (
+                market.get("last_updated_time")
+                or market.get("updated_time")
+                or market.get("updated_at")
+                or market.get("close_time")
+            )
+            quote_age = 0.0
+            if last_updated:
+                try:
+                    quote_age = max(0.0, now - float(last_updated))
+                except Exception:
+                    quote_age = 0.0
+            self._api_failures = 0
+            self._sync_safety_state()
+            return balance_usd, open_positions, yes_bid, yes_ask, quote_age
+        except Exception as exc:
+            self._api_failures += 1
+            self._sync_safety_state()
+            logger.warning("Live context fetch failed: %s", exc)
+            if self._api_failures >= self.max_api_failures_before_halt:
+                self._halt_entries(
+                    f"API failures >= {self.max_api_failures_before_halt}",
+                    cooldown_seconds=900.0,
+                )
+            raise
 
     def _record_signal(self, signal: Signal) -> Optional[str]:
         """Persist a signal with WATCH dedup (mirrors PaperBroker behavior)."""
@@ -109,12 +207,31 @@ class LiveBroker:
         return signal_id
 
     def _check_safety(self) -> bool:
+        hour = time.gmtime().tm_hour
+        if self.session_start_hour_utc == self.session_end_hour_utc:
+            in_window = True
+        elif self.session_start_hour_utc < self.session_end_hour_utc:
+            in_window = self.session_start_hour_utc <= hour < self.session_end_hour_utc
+        else:
+            in_window = hour >= self.session_start_hour_utc or hour < self.session_end_hour_utc
+        if not in_window:
+            logger.info(
+                "Outside live trading window UTC %02d:00-%02d:00",
+                self.session_start_hour_utc,
+                self.session_end_hour_utc,
+            )
+            return False
+        self._clear_halt_if_elapsed()
+        if self._halted_until > time.time():
+            logger.error("Live entries halted: %s", self._halt_reason or "safety halt")
+            return False
         # Dry-run bypasses the LIVE_ENABLED gate because no capital is at risk.
         if not self.dry_run and not self.live_enabled and os.getenv("LIVE_ENABLED", "false").lower() != "true":
             logger.error("Live trading blocked: set LIVE_ENABLED=true to enable")
             return False
         if self.risk and self.risk.trading_halted():
             logger.error("Daily loss limit reached (%.2f)", self.risk.max_daily_loss_usd)
+            self._halt_entries(self.risk.halt_reason or "Risk manager halted trading", cooldown_seconds=600.0)
             return False
         today = time.strftime("%Y-%m-%d")
         if today != self._day:
@@ -122,6 +239,7 @@ class LiveBroker:
             self.daily_pnl = 0.0
         if self.daily_pnl <= -self.max_daily_loss:
             logger.error("Daily loss limit reached (%.2f)", self.max_daily_loss)
+            self._halt_entries("Live broker daily loss limit reached", cooldown_seconds=600.0)
             return False
         return True
 
@@ -175,41 +293,85 @@ class LiveBroker:
             _block_entry(f"cooldown: {remaining}s remaining after recent stop-loss")
             return None
 
+        blocked, game_reason, event_key = reserve_game_entry_slot(
+            self.store, self.risk, signal.ticker, self._trade_mode, self._event_buy_counts
+        )
+        if blocked:
+            logger.info("Game entry limit reached for %s", signal.ticker)
+            _block_entry(game_reason)
+            return None
+
         action = "buy"
         fill_estimate = signal.price
+        live_balance_usd = None
+        quote_yes_bid = 0.0
+        quote_yes_ask = 0.0
+        quote_age_seconds = 0.0
 
         pattern_type = signal.pattern_type or ""
         sport = infer_sport_from_ticker(signal.ticker)
         learning_mult = 1.0
+        confidence_tier = "B"
         if self.learning_gate and pattern_type:
-            learn = self.learning_gate.evaluate(pattern_type, sport)
+            learn = self.learning_gate.evaluate(
+                pattern_type, sport, entry_price=fill_estimate
+            )
             if not learn.allowed:
                 logger.warning(
                     "LEARNING BLOCK live entry: %s — %s",
                     signal.ticker,
                     learn.reason,
                 )
+                release_game_entry_slot(self._event_buy_counts, event_key)
                 _block_entry(f"learning gate: {learn.reason}")
                 return None
             learning_mult = learn.size_multiplier
+            if learn.prob_profitable >= 0.75 and learn.kelly_fraction >= 0.05:
+                confidence_tier = "A+"
+            elif learn.prob_profitable >= 0.65 and learn.kelly_fraction >= 0.02:
+                confidence_tier = "A"
+            else:
+                confidence_tier = "B"
+            if confidence_tier == "B":
+                release_game_entry_slot(self._event_buy_counts, event_key)
+                _block_entry(
+                    f"learning gate: confidence tier {confidence_tier} (P={learn.prob_profitable:.0%}, kelly={learn.kelly_fraction:.1%})"
+                )
+                return None
 
         open_positions: list[dict] = []
         if self.risk:
             try:
-                balance = self.client.get_balance()
-                bal_cents = float(balance.get("balance", 0))
-                self.risk.update_bankroll(bal_cents / 100.0)
-                positions = self.client.get_positions()
-                for pos in positions.get("market_positions", []):
-                    for side_key in ("yes", "no"):
-                        cnt = int(float(pos.get(f"{side_key}_count_fp") or 0))
-                        if cnt > 0:
-                            open_positions.append({"entry_price": signal.price, "count": cnt})
-            except Exception:
-                pass
+                (
+                    live_balance_usd,
+                    open_positions,
+                    quote_yes_bid,
+                    quote_yes_ask,
+                    quote_age_seconds,
+                ) = self._fetch_live_context(signal.ticker)
+                self.risk.update_bankroll(live_balance_usd)
+                q = self.risk.check_market_quality(
+                    yes_bid=quote_yes_bid,
+                    yes_ask=quote_yes_ask,
+                    quote_age_seconds=quote_age_seconds,
+                    max_quote_age_seconds=self.max_quote_age_seconds,
+                )
+                if not q.allowed:
+                    release_game_entry_slot(self._event_buy_counts, event_key)
+                    _block_entry(f"risk gate: {q.reason}")
+                    return None
+                if signal.side == "yes" and quote_yes_ask > 0:
+                    fill_estimate = quote_yes_ask
+                elif signal.side == "no" and quote_yes_bid > 0:
+                    fill_estimate = max(0.01, 1.0 - quote_yes_bid)
+            except Exception as exc:
+                release_game_entry_slot(self._event_buy_counts, event_key)
+                _block_entry(f"live context failed: {exc}")
+                return None
             decision = self.risk.check_entry(signal, fill_estimate, open_positions)
             if not decision.allowed:
                 logger.warning("RISK BLOCK live entry: %s — %s", signal.ticker, decision.reason)
+                release_game_entry_slot(self._event_buy_counts, event_key)
                 _block_entry(f"risk gate: {decision.reason}")
                 return None
             count = decision.count
@@ -220,6 +382,25 @@ class LiveBroker:
                 count = min(int(count * size_mult), cap, self.max_position_size)
             elif size_mult < 1.0:
                 count = max(1, int(count * size_mult))
+            if confidence_tier == "A":
+                count = min(count, 1)
+            # Final survival clamp: never spend below hard cash reserve.
+            balance_for_clamp = live_balance_usd if live_balance_usd is not None else self.risk.bankroll_usd
+            reserve_floor = max(
+                self.risk.min_cash_reserve_usd,
+                balance_for_clamp * (self.risk.min_account_reserve_pct / 100.0),
+            )
+            spendable = max(0.0, balance_for_clamp - reserve_floor)
+            by_cash = int(spendable / max(fill_estimate, 0.01))
+            count = min(count, by_cash)
+            if balance_for_clamp <= self.risk.low_equity_cutoff_usd:
+                count = min(count, 1)
+            if count < 1:
+                release_game_entry_slot(self._event_buy_counts, event_key)
+                _block_entry(
+                    f"risk gate: reserve floor ${reserve_floor:.2f} blocks entry at balance ${balance_for_clamp:.2f}"
+                )
+                return None
         else:
             count = max(1, int(min(self.default_count, self.max_position_size) * learning_mult))
 
@@ -260,6 +441,10 @@ class LiveBroker:
                     signal_type=signal.signal_type.value,
                     reason=signal.reason,
                 )
+                if event_key:
+                    self._event_buy_counts[event_key] = self.store.count_buy_trades_for_event(
+                        event_key, self._trade_mode
+                    )
             logger.info("%s ORDER: %s", "DRY-RUN" if self.dry_run else "LIVE", order)
             pos_key = f"{signal.ticker}:{side}"
             self._open_entries[pos_key] = {
@@ -272,10 +457,12 @@ class LiveBroker:
                 # On final exit, this is added to the exit PnL so the trade's
                 # full lifecycle PnL is reported to learning.
                 "realized_partial_pnl": 0.0,
+                "confidence_tier": confidence_tier,
             }
             return order
         except Exception as exc:
             logger.error("Order failed: %s", exc)
+            release_game_entry_slot(self._event_buy_counts, event_key)
             return None
 
     def _scale_out_position(self, signal: Signal, fraction: float) -> Optional[dict]:
@@ -415,6 +602,11 @@ class LiveBroker:
             "live_enabled": self.live_enabled,
             "orders_placed": len(self.orders_placed),
             "daily_pnl": self.daily_pnl,
+            "safety_halted": self._halted_until > time.time(),
+            "safety_reason": self._halt_reason,
+            "safety_resume_at": self._halted_until or None,
+            "api_failures": self._api_failures,
+            "order_failures": self._order_failures,
         }
         try:
             balance = self.client.get_balance()
@@ -433,6 +625,13 @@ class LiveBroker:
                     mode=self._trade_mode,
                     realized_pnl=self.daily_pnl,
                     live_balance=live_balance,
+                    extra={
+                        "safety_halted": status["safety_halted"],
+                        "safety_reason": status["safety_reason"],
+                        "safety_resume_at": status["safety_resume_at"],
+                        "api_failures": status["api_failures"],
+                        "order_failures": status["order_failures"],
+                    },
                 )
         except Exception as exc:
             status["error"] = str(exc)

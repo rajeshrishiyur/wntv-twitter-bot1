@@ -43,6 +43,11 @@
     <label>Markets Tracked</label>
     <div class="value" id="bot-markets">—</div>
   </div>
+  <div class="card">
+    <label>Live Safety</label>
+    <div class="value" id="bot-safety">—</div>
+    <div class="card-sub" id="bot-safety-detail">—</div>
+  </div>
 </div>
 
 <div style="display:flex;gap:12px;margin-bottom:24px;flex-wrap:wrap;">
@@ -58,6 +63,10 @@
 <div class="alert alert-info" style="margin-top:16px;">
   The bot runs as a background task inside the dashboard server. Starting it here is equivalent to
   <code>python main.py run --mode &lt;mode&gt;</code>. API credentials must be configured in <code>.env</code>.
+  <br><br>
+  <strong>Paper mode:</strong> when <code>paper.aggressive: true</code> in <code>config.yaml</code>, the bot uses
+  larger size (up to 100 contracts), $600 exposure, 5 open positions, full learning probe size, and stops new entries
+  after <strong>+$50</strong> realized today.
 </div>
 {% endblock %}
 
@@ -76,6 +85,14 @@
       document.getElementById("bot-uptime").textContent = running ? fmtDuration(bot.uptime_seconds) : "—";
       document.getElementById("bot-last-scan").textContent = fmtTime(bot.last_scan_at);
       document.getElementById("bot-markets").textContent = status.markets_tracked ?? "—";
+      const halted = !!status.live_safety_halted;
+      const safetyEl = document.getElementById("bot-safety");
+      safetyEl.textContent = halted ? "HALTED" : "ACTIVE";
+      safetyEl.className = "value " + (halted ? "negative" : "positive");
+      document.getElementById("bot-safety-detail").textContent =
+        halted
+          ? (status.live_safety_reason || "Safety halt")
+          : `API fails ${status.live_api_failures ?? 0} · Order fails ${status.live_order_failures ?? 0}`;
       syncModeToggle(bot.mode);
 
       document.getElementById("btn-start").disabled = running;
